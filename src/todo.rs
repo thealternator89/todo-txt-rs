@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use chrono::NaiveDate;
+use chrono::{Duration, NaiveDate};
+
+pub const DUE_SOON_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
@@ -43,7 +45,8 @@ pub enum StatusFilter {
     All,
     Active,
     Completed,
-    Due,
+    DueToday,
+    DueSoon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,7 +83,8 @@ pub struct TodoCounts {
     pub total: usize,
     pub active: usize,
     pub completed: usize,
-    pub due: usize,
+    pub due_today: usize,
+    pub due_soon: usize,
 }
 
 fn parse_date_token(token: &str) -> Option<NaiveDate> {
@@ -358,6 +362,23 @@ impl TodoItem {
         };
 
         (primary, due)
+    }
+
+    /// Returns `true` if this incomplete task is due today or overdue (`due <= today`).
+    pub fn is_due_today(&self, today: NaiveDate) -> bool {
+        !self.completed && self.due_date.is_some_and(|due| due <= today)
+    }
+
+    /// Returns `true` if this incomplete task is due from today through the next `DUE_SOON_DAYS` days.
+    pub fn is_due_soon(&self, today: NaiveDate) -> bool {
+        if self.completed {
+            return false;
+        }
+        let horizon = today
+            .checked_add_signed(Duration::days(DUE_SOON_DAYS))
+            .unwrap_or(NaiveDate::MAX);
+        self.due_date
+            .is_some_and(|due| due >= today && due <= horizon)
     }
 }
 
@@ -716,7 +737,7 @@ impl TodoList {
         before - self.lines.len()
     }
 
-    pub fn counts(&self) -> TodoCounts {
+    pub fn counts(&self, today: NaiveDate) -> TodoCounts {
         let mut counts = TodoCounts::default();
         for item in self.tasks() {
             counts.total += 1;
@@ -724,8 +745,11 @@ impl TodoList {
                 counts.completed += 1;
             } else {
                 counts.active += 1;
-                if item.due_date.is_some() {
-                    counts.due += 1;
+                if item.is_due_today(today) {
+                    counts.due_today += 1;
+                }
+                if item.is_due_soon(today) {
+                    counts.due_soon += 1;
                 }
             }
         }
@@ -810,6 +834,7 @@ impl TodoList {
         priority: Option<char>,
         query: &str,
         sort_order: SortOrder,
+        today: NaiveDate,
     ) -> Vec<&TodoItem> {
         let query_lower = query.trim().to_ascii_lowercase();
         let mut items: Vec<&TodoItem> = self
@@ -818,7 +843,8 @@ impl TodoList {
                 StatusFilter::All => true,
                 StatusFilter::Active => !item.completed,
                 StatusFilter::Completed => item.completed,
-                StatusFilter::Due => !item.completed && item.due_date.is_some(),
+                StatusFilter::DueToday => item.is_due_today(today),
+                StatusFilter::DueSoon => item.is_due_soon(today),
             })
             .filter(|item| {
                 project
@@ -997,6 +1023,7 @@ Plain task without metadata
 x 2026-12-21 Completed +app
 ";
         let list = TodoList::parse(content);
+        let today = d(2026, 12, 23);
 
         let by_prio = list.filtered_sorted(
             StatusFilter::Active,
@@ -1005,6 +1032,7 @@ x 2026-12-21 Completed +app
             None,
             "",
             SortOrder::Priority,
+            today,
         );
         assert_eq!(by_prio.len(), 3);
         assert_eq!(by_prio[0].priority, Some('A'));
@@ -1012,12 +1040,13 @@ x 2026-12-21 Completed +app
         assert_eq!(by_prio[2].priority, None);
 
         let by_due = list.filtered_sorted(
-            StatusFilter::Due,
+            StatusFilter::DueSoon,
             None,
             None,
             None,
             "",
             SortOrder::DueDate,
+            today,
         );
         assert_eq!(by_due.len(), 2);
         assert_eq!(by_due[0].due_date, Some(d(2026, 12, 24)));
@@ -1030,10 +1059,69 @@ x 2026-12-21 Completed +app
             None,
             "",
             SortOrder::FileOrder,
+            today,
         );
         assert_eq!(by_project.len(), 2);
         assert_eq!(by_project[0].priority, Some('A'));
         assert!(by_project[1].completed);
+    }
+
+    #[test]
+    fn due_today_and_due_soon_filters_and_counts() {
+        let today = d(2026, 12, 23);
+        let content = "\
+Overdue task due:2026-12-22
+Due today task due:2026-12-23
+Due tomorrow task due:2026-12-24
+Due in 7 days task due:2026-12-30
+Due in 8 days task due:2026-12-31
+No due date task
+x 2026-12-23 Completed overdue due:2026-12-22
+x 2026-12-23 Completed today due:2026-12-23
+x 2026-12-23 Completed soon due:2026-12-26
+";
+        let list = TodoList::parse(content);
+
+        let counts = list.counts(today);
+        assert_eq!(counts.total, 9);
+        assert_eq!(counts.active, 6);
+        assert_eq!(counts.completed, 3);
+        assert_eq!(counts.due_today, 2);
+        assert_eq!(counts.due_soon, 3);
+
+        let due_today = list.filtered_sorted(
+            StatusFilter::DueToday,
+            None,
+            None,
+            None,
+            "",
+            SortOrder::FileOrder,
+            today,
+        );
+        let due_today_descs: Vec<&str> = due_today.iter().map(|t| t.description.as_str()).collect();
+        assert_eq!(
+            due_today_descs,
+            vec!["Overdue task due:2026-12-22", "Due today task due:2026-12-23"]
+        );
+
+        let due_soon = list.filtered_sorted(
+            StatusFilter::DueSoon,
+            None,
+            None,
+            None,
+            "",
+            SortOrder::FileOrder,
+            today,
+        );
+        let due_soon_descs: Vec<&str> = due_soon.iter().map(|t| t.description.as_str()).collect();
+        assert_eq!(
+            due_soon_descs,
+            vec![
+                "Due today task due:2026-12-23",
+                "Due tomorrow task due:2026-12-24",
+                "Due in 7 days task due:2026-12-30",
+            ]
+        );
     }
 
     #[test]

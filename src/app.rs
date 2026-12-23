@@ -24,7 +24,7 @@ use crate::colors::{context_color, priority_color, project_color};
 use crate::config::{AppConfig, ColorScheme};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore};
-use crate::todo::{DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoItem, TodoList};
+use crate::todo::{DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoCounts, TodoItem, TodoList};
 
 #[derive(Debug, Clone)]
 enum SyncStatus {
@@ -535,9 +535,8 @@ impl TodoApp {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, counts: TodoCounts, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let counts = self.todos.counts();
         let priorities = self.todos.priority_counts();
         let projects = self.todos.project_counts();
         let contexts = self.todos.context_counts();
@@ -645,12 +644,24 @@ impl TodoApp {
                                     .child(
                                         nav_row(
                                             ("view", 3),
-                                            "Due".to_string(),
-                                            counts.due,
-                                            self.status_filter == StatusFilter::Due,
+                                            "Due Today".to_string(),
+                                            counts.due_today,
+                                            self.status_filter == StatusFilter::DueToday,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.status_filter = StatusFilter::Due;
+                                            this.status_filter = StatusFilter::DueToday;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        nav_row(
+                                            ("view", 4),
+                                            "Due Soon".to_string(),
+                                            counts.due_soon,
+                                            self.status_filter == StatusFilter::DueSoon,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.status_filter = StatusFilter::DueSoon;
                                             cx.notify();
                                         })),
                                     ),
@@ -1027,7 +1038,7 @@ impl Render for TodoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let today = today_local();
-        let counts = self.todos.counts();
+        let counts = self.todos.counts(today);
         let query = self.search_input.read(cx).value().to_string();
         let has_filters = self.has_active_filters(cx);
 
@@ -1040,6 +1051,7 @@ impl Render for TodoApp {
                 self.selected_priority,
                 &query,
                 self.sort_order,
+                today,
             )
             .into_iter()
             .cloned()
@@ -1056,7 +1068,7 @@ impl Render for TodoApp {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(counts, cx))
                     .child(
                         v_flex()
                             .flex_1()

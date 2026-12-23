@@ -9,7 +9,7 @@ Your tasks stay in a single, human-readable plain-text file you own forever—no
 - **Live file watching & atomic saves**: Edits in the app save immediately via temp-file-and-rename, while external changes to your `todo.txt` reload automatically.
 - **Quick-add & structured editing**: Capture tasks inline or open the task modal for priority controls and date pickers (creation, due, and completion dates).
 - **Smart inline autocomplete**: Type `+` for projects, `@` for contexts/mentions, or `key:` for tags and tag values, populated from your existing tasks.
-- **Focused organization**: Filter by status (`All`, `Active`, `Completed`, `Due`), sort by priority, due date, creation date, or file order, and toggle between light and dark themes.
+- **Focused organization**: Filter by status (`All`, `Active`, `Completed`, `Due Today`, `Due Soon`), sort by priority, due date, creation date, or file order, and toggle between light and dark themes.
 - **Deterministic visual badges**: `+project` and `@context` tokens are rendered with consistent, color-coded badges alongside semantic priority indicators.
 
 ## How `todo.txt` Works Here
