@@ -1,22 +1,30 @@
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{ElementExt as _, StyledExt as _};
 use gpui_kit::component::{
-    ActiveTheme as _, ColorName, Icon, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::autocomplete::InlineAutocomplete;
+use crate::colors::{context_color, priority_color, project_color};
+use crate::config::{AppConfig, ColorScheme};
+use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore};
-use crate::todo::{DescriptionSegment, SortOrder, StatusFilter, TodoItem, TodoList};
+use crate::todo::{DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoItem, TodoList};
 
 #[derive(Debug, Clone)]
 enum SyncStatus {
@@ -45,22 +53,13 @@ fn today_local() -> NaiveDate {
     Local::now().date_naive()
 }
 
-fn priority_color(priority: char) -> ColorName {
-    match priority {
-        'A' => ColorName::Red,
-        'B' => ColorName::Orange,
-        'C' => ColorName::Yellow,
-        _ => ColorName::Blue,
-    }
-}
-
 pub struct TodoApp {
+    config: AppConfig,
     store: TodoStore,
     todos: TodoList,
     add_input: Entity<InputState>,
+    add_autocomplete: InlineAutocomplete,
     search_input: Entity<InputState>,
-    edit_input: Entity<InputState>,
-    editing_id: Option<usize>,
     new_task_priority: Option<char>,
     status_filter: StatusFilter,
     selected_project: Option<String>,
@@ -70,11 +69,17 @@ pub struct TodoApp {
     sync_status: SyncStatus,
     _watcher: Option<FileWatcher>,
     _watch_task: Option<Task<()>>,
+    _modal_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TodoApp {
-    pub fn new(initial_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_path: PathBuf,
+        config: AppConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut store = TodoStore::new(initial_path);
         let (todos, sync_status) = match store.load() {
             Ok(list) => (list, SyncStatus::Watching),
@@ -87,15 +92,25 @@ impl TodoApp {
         });
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter tasks..."));
-        let edit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Edit raw todo.txt line"));
 
         let sub_add = cx.subscribe_in(
             &add_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let catalog = this.todos.autocomplete_catalog();
+                    this.add_autocomplete.refresh(
+                        this.add_input.read(cx),
+                        &catalog,
+                        today_local(),
+                        true,
+                    );
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if !this.add_autocomplete.is_open() => {
                     this.add_todo(window, cx);
                 }
+                _ => {}
             },
         );
         let sub_search = cx.subscribe_in(
@@ -107,23 +122,14 @@ impl TodoApp {
                 }
             },
         );
-        let sub_edit = cx.subscribe_in(
-            &edit_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.commit_edit(window, cx);
-                }
-            },
-        );
 
         let mut app = Self {
+            config,
             store,
             todos,
             add_input,
+            add_autocomplete: InlineAutocomplete::default(),
             search_input,
-            edit_input,
-            editing_id: None,
             new_task_priority: None,
             status_filter: StatusFilter::All,
             selected_project: None,
@@ -133,7 +139,8 @@ impl TodoApp {
             sync_status,
             _watcher: None,
             _watch_task: None,
-            _subscriptions: vec![sub_add, sub_search, sub_edit],
+            _modal_subscription: None,
+            _subscriptions: vec![sub_add, sub_search],
         };
 
         app.start_watching(cx);
@@ -174,7 +181,7 @@ impl TodoApp {
         match self.store.reload_if_changed() {
             Ok(Some(new_list)) => {
                 self.todos = new_list;
-                self.editing_id = None;
+                self.add_autocomplete.clear();
                 self.sync_status = SyncStatus::Reloaded(now_hms());
                 cx.notify();
             }
@@ -208,6 +215,7 @@ impl TodoApp {
             self.add_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
             });
+            self.add_autocomplete.clear();
             self.new_task_priority = None;
             self.persist(cx);
         }
@@ -215,42 +223,8 @@ impl TodoApp {
 
     fn toggle_todo(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.todos.toggle_complete(id, today_local()) {
-            if self.editing_id == Some(id) {
-                self.editing_id = None;
-            }
             self.persist(cx);
         }
-    }
-
-    fn start_edit(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = self.todos.task_by_id(id).map(|t| t.raw_line.clone()) else {
-            return;
-        };
-        self.editing_id = Some(id);
-        self.edit_input.update(cx, |input, cx| {
-            input.set_value(raw, window, cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    fn commit_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.editing_id else {
-            return;
-        };
-        let raw = self.edit_input.read(cx).value().to_string();
-        if raw.trim().is_empty() {
-            return;
-        }
-        if self.todos.update_task_raw(id, &raw) {
-            self.editing_id = None;
-            self.persist(cx);
-        }
-    }
-
-    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        self.editing_id = None;
-        cx.notify();
     }
 
     fn cycle_priority(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -261,16 +235,12 @@ impl TodoApp {
 
     fn delete_todo(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.todos.delete_task(id) {
-            if self.editing_id == Some(id) {
-                self.editing_id = None;
-            }
             self.persist(cx);
         }
     }
 
     fn clear_completed(&mut self, cx: &mut Context<Self>) {
         if self.todos.clear_completed() > 0 {
-            self.editing_id = None;
             self.persist(cx);
         }
     }
@@ -283,6 +253,157 @@ impl TodoApp {
             _ => None,
         };
         cx.notify();
+    }
+
+    fn open_new_task_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_autocomplete.clear();
+        let raw = self.add_input.read(cx).value().to_string();
+        let draft = TaskDraft::from_raw_input(&raw, self.new_task_priority, today_local());
+        self.open_task_modal(
+            TaskModalMode::Create {
+                clear_quick_add: true,
+            },
+            draft,
+            window,
+            cx,
+        );
+    }
+
+    fn open_edit_task_modal(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.todos.task_by_id(id) else {
+            return;
+        };
+        let draft = TaskDraft::from_item(task);
+        self.open_task_modal(TaskModalMode::Edit(id), draft, window, cx);
+    }
+
+    fn open_task_modal(
+        &mut self,
+        mode: TaskModalMode,
+        draft: TaskDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = self.todos.autocomplete_catalog();
+        let is_edit = matches!(mode, TaskModalMode::Edit(_));
+
+        let modal = cx.new(|cx| {
+            TaskModal::new(mode, draft, today_local(), catalog, window, cx)
+        });
+
+        let modal_for_sub = modal.clone();
+        self._modal_subscription = Some(cx.subscribe_in(
+            &modal,
+            window,
+            move |this, _, _: &TaskModalSubmit, window, cx| {
+                let Some((mode, draft)) =
+                    modal_for_sub.update(cx, |m, cx| m.prepare_submit(window, cx))
+                else {
+                    return;
+                };
+                this.apply_modal_save(mode, draft, window, cx);
+                window.close_dialog(cx);
+            },
+        ));
+
+        type CommitFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
+        let initial_focus = Cell::new(true);
+        let app_weak = cx.entity().downgrade();
+        let modal_for_commit = modal.clone();
+        let commit: CommitFn = Rc::new(move |window, cx| {
+            let Some((mode, draft)) =
+                modal_for_commit.update(cx, |m, cx| m.prepare_submit(window, cx))
+            else {
+                return false;
+            };
+            let _ = app_weak.update(cx, |app, cx| {
+                app.apply_modal_save(mode, draft, window, cx);
+            });
+            true
+        });
+
+        let title = if is_edit {
+            "Edit Task"
+        } else {
+            "New Task"
+        };
+        let save_label = if is_edit { "Save" } else { "Add Task" };
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                modal
+                    .read(cx)
+                    .description_focus_handle(cx)
+                    .focus(window, cx);
+            }
+
+            let commit_ok = commit.clone();
+            let commit_btn = commit.clone();
+            let modal_for_ok = modal.clone();
+
+            dialog
+                .title(title)
+                .width(px(560.))
+                .centered()
+                .child(modal.clone())
+                .on_ok(move |_, window, cx| {
+                    if modal_for_ok.read(cx).is_autocomplete_open() {
+                        return false;
+                    }
+                    commit_ok(window, cx)
+                })
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("modal-cancel")
+                                .outline()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("modal-save")
+                                .primary()
+                                .label(save_label)
+                                .on_click(move |_, window, cx| {
+                                    if commit_btn(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn apply_modal_save(
+        &mut self,
+        mode: TaskModalMode,
+        draft: TaskDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match mode {
+            TaskModalMode::Create { clear_quick_add } => {
+                if self.todos.add_task_from_draft(&draft).is_some() {
+                    if clear_quick_add {
+                        self.add_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        self.new_task_priority = None;
+                    }
+                    self.persist(cx);
+                }
+            }
+            TaskModalMode::Edit(id) => {
+                if self.todos.update_task_from_draft(id, &draft)
+                    || self.todos.add_task_from_draft(&draft).is_some()
+                {
+                    self.persist(cx);
+                }
+            }
+        }
     }
 
     fn has_active_filters(&self, cx: &App) -> bool {
@@ -326,7 +447,7 @@ impl TodoApp {
 
     fn switch_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.store = TodoStore::new(path);
-        self.editing_id = None;
+        self.add_autocomplete.clear();
         self.status_filter = StatusFilter::All;
         self.selected_project = None;
         self.selected_context = None;
@@ -347,17 +468,7 @@ impl TodoApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let is_dark = theme.is_dark();
-        let file_name = self
-            .store
-            .path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("todo.txt")
-            .to_string();
-        let sync_label = self.sync_status.label();
-        let sync_is_error = matches!(self.sync_status, SyncStatus::Error(_));
+        let is_dark = cx.theme().is_dark();
 
         TitleBar::new()
             .child(
@@ -376,30 +487,12 @@ impl TodoApp {
                                     .text_sm()
                                     .font_semibold()
                                     .child("todo.txt"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("· {file_name}")),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Tag::with_variant(
-                                    Tag::secondary(),
-                                    if sync_is_error {
-                                        gpui_kit::component::tag::TagVariant::Danger
-                                    } else {
-                                        gpui_kit::component::tag::TagVariant::Secondary
-                                    },
-                                )
-                                .rounded_full()
-                                .child(sync_label),
-                            )
                             .child(
                                 Button::new("open-file-btn")
                                     .ghost()
@@ -424,14 +517,19 @@ impl TodoApp {
                                     } else {
                                         "Switch to dark mode"
                                     })
-                                    .on_click(move |_, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         let next = if is_dark {
                                             ThemeMode::Light
                                         } else {
                                             ThemeMode::Dark
                                         };
                                         Theme::change(next, Some(window), cx);
-                                    }),
+                                        this.config.color_scheme =
+                                            ColorScheme::from_theme_mode(next);
+                                        if let Err(err) = this.config.save() {
+                                            eprintln!("failed to save config: {err}");
+                                        }
+                                    })),
                             ),
                     ),
             )
@@ -577,13 +675,16 @@ impl TodoApp {
                                                     let selected =
                                                         self.selected_priority == Some(prio);
                                                     let tag = Tag::color(priority_color(prio))
-                                                        .rounded_full();
-                                                    let tag = if selected { tag } else { tag.outline() };
+                                                        .rounded_full()
+                                                        .when(selected, |t| {
+                                                            t.border_color(theme.foreground)
+                                                        })
+                                                        .when(!selected, |t| t.opacity(0.65));
                                                     div()
                                                         .id(("prio-chip", prio as usize))
                                                         .cursor_pointer()
                                                         .child(
-                                                            tag.child(format!("({prio}) {count}")),
+                                                            tag.child(format!("{prio} · {count}")),
                                                         )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -710,7 +811,17 @@ impl TodoApp {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let task_id = task.id;
-        let is_editing = self.editing_id == Some(task_id);
+        let segments = task.description_segments();
+        let date_label = match (task.completion_date, task.creation_date) {
+            (Some(comp), Some(created)) => Some(format!(
+                "{} (created {})",
+                comp.format("%Y-%m-%d"),
+                created.format("%Y-%m-%d")
+            )),
+            (Some(comp), None) => Some(comp.format("%Y-%m-%d").to_string()),
+            (None, Some(created)) => Some(created.format("%Y-%m-%d").to_string()),
+            (None, None) => None,
+        };
 
         let row_bg = if task.completed {
             theme.background
@@ -737,61 +848,46 @@ impl TodoApp {
                         this.toggle_todo(task_id, cx);
                     })),
             )
-            .when_some(task.priority, |row, prio| {
-                row.child(
-                    div()
-                        .id(("todo-prio", task_id))
-                        .cursor_pointer()
-                        .child(
-                            Tag::color(priority_color(prio))
-                                .outline()
-                                .rounded_full()
-                                .child(prio.to_string()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cycle_priority(task_id, cx);
-                        })),
-                )
-            })
-            .child(if is_editing {
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
+            .child(
+                div()
+                    .w(px(26.))
+                    .flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.edit_input).small()))
-                    .child(
-                        Button::new(("save-edit", task_id))
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Check)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.commit_edit(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(("cancel-edit", task_id))
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(if let Some(prio) = task.priority {
+                        div()
+                            .id(("todo-prio", task_id))
+                            .when(!task.completed, |el| {
+                                el.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.cycle_priority(task_id, cx);
+                                    },
+                                ))
+                            })
+                            .child(
+                                Tag::color(priority_color(prio))
+                                    .rounded_full()
+                                    .font_semibold()
+                                    .child(prio.to_string()),
+                            )
+                            .into_any_element()
+                    } else if !task.completed {
+                        Button::new(("todo-prio", task_id))
                             .ghost()
                             .xsmall()
-                            .icon(IconName::X)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_edit(cx);
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                let segments = task.description_segments();
-                let date_label = match (task.completion_date, task.creation_date) {
-                    (Some(comp), Some(created)) => Some(format!(
-                        "{} (created {})",
-                        comp.format("%Y-%m-%d"),
-                        created.format("%Y-%m-%d")
-                    )),
-                    (Some(comp), None) => Some(comp.format("%Y-%m-%d").to_string()),
-                    (None, Some(created)) => Some(created.format("%Y-%m-%d").to_string()),
-                    (None, None) => None,
-                };
-
+                            .icon(IconName::Flag)
+                            .text_color(theme.muted_foreground)
+                            .tooltip("Set priority")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cycle_priority(task_id, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
+            .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -813,12 +909,12 @@ impl TodoApp {
                                         .into_any_element(),
                                     DescriptionSegment::Project(project) => {
                                         let p_clone = project.clone();
+                                        let color = project_color(&project);
                                         div()
                                             .id(("seg-proj", task_id * 1000 + seg_idx))
                                             .cursor_pointer()
                                             .child(
-                                                Tag::color(ColorName::Blue)
-                                                    .outline()
+                                                Tag::color(color)
                                                     .rounded_full()
                                                     .child(format!("+{project}")),
                                             )
@@ -836,12 +932,12 @@ impl TodoApp {
                                     }
                                     DescriptionSegment::Context(context) => {
                                         let c_clone = context.clone();
+                                        let color = context_color(&context);
                                         div()
                                             .id(("seg-ctx", task_id * 1000 + seg_idx))
                                             .cursor_pointer()
                                             .child(
-                                                Tag::color(ColorName::Emerald)
-                                                    .outline()
+                                                Tag::color(color)
                                                     .rounded_full()
                                                     .child(format!("@{context}")),
                                             )
@@ -863,9 +959,9 @@ impl TodoApp {
                                                 NaiveDate::parse_from_str(&value, "%Y-%m-%d")
                                             {
                                                 if !task.completed && due < today {
-                                                    Tag::color(ColorName::Red).outline()
+                                                    Tag::danger()
                                                 } else if !task.completed && due == today {
-                                                    Tag::color(ColorName::Amber).outline()
+                                                    Tag::warning()
                                                 } else {
                                                     Tag::secondary()
                                                 }
@@ -889,48 +985,33 @@ impl TodoApp {
                                 .text_color(theme.muted_foreground)
                                 .child(date_str),
                         )
-                    })
-                    .into_any_element()
-            })
-            .when(!is_editing, |row| {
-                row.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .when(!task.completed, |actions| {
-                            actions.child(
-                                Button::new(("cycle-prio", task_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Flag)
-                                    .tooltip("Cycle priority")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cycle_priority(task_id, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(("edit-btn", task_id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Pencil)
-                                .tooltip("Edit raw line")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_edit(task_id, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("delete-btn", task_id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Trash)
-                                .tooltip("Delete task")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_todo(task_id, cx);
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(("edit-btn", task_id))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Pencil)
+                            .tooltip("Edit task")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_edit_task_modal(task_id, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("delete-btn", task_id))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Trash)
+                            .tooltip("Delete task")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_todo(task_id, cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -957,10 +1038,6 @@ impl Render for TodoApp {
             .collect();
 
         let visible_count = visible_tasks.len();
-        let prio_label = match self.new_task_priority {
-            Some(p) => format!("({p})"),
-            None => "Pri".to_string(),
-        };
 
         v_flex()
             .size_full()
@@ -985,22 +1062,102 @@ impl Render for TodoApp {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        Button::new("new-prio-btn")
-                                            .outline()
-                                            .small()
-                                            .label(prio_label)
-                                            .tooltip("Set default priority for new task")
+                                    .child(if let Some(prio) = self.new_task_priority {
+                                        div()
+                                            .id("new-prio-btn")
+                                            .cursor_pointer()
+                                            .px_1()
+                                            .py_1()
+                                            .child(
+                                                Tag::color(priority_color(prio))
+                                                    .rounded_full()
+                                                    .font_semibold()
+                                                    .child(prio.to_string()),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cycle_new_task_priority(cx);
-                                            })),
-                                    )
-                                    .child(
+                                            }))
+                                            .into_any_element()
+                                    } else {
+                                        Button::new("new-prio-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Flag)
+                                            .tooltip("Set priority for new task")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_new_task_priority(cx);
+                                            }))
+                                            .into_any_element()
+                                    })
+                                    .child({
+                                        let app_entity = cx.entity();
+                                        let on_select = {
+                                            let app_entity = app_entity.clone();
+                                            move |idx: usize, window: &mut Window, cx: &mut App| {
+                                                app_entity.update(cx, |this, cx| {
+                                                    let catalog = this.todos.autocomplete_catalog();
+                                                    if this.add_autocomplete.accept(
+                                                        Some(idx),
+                                                        &this.add_input,
+                                                        &catalog,
+                                                        today_local(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    ) {
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        };
+                                        let on_dismiss = {
+                                            let app_entity = app_entity.clone();
+                                            move |_window: &mut Window, cx: &mut App| {
+                                                app_entity.update(cx, |this, cx| {
+                                                    this.add_autocomplete.dismiss();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        };
+
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.add_input).small()),
-                                    )
+                                            .relative()
+                                            .on_prepaint({
+                                                let app_entity = app_entity.clone();
+                                                move |bounds, _, cx| {
+                                                    app_entity.update(cx, |this, _| {
+                                                        this.add_autocomplete.input_bounds = bounds;
+                                                    });
+                                                }
+                                            })
+                                            .capture_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, window, cx| {
+                                                    let catalog =
+                                                        this.todos.autocomplete_catalog();
+                                                    if this.add_autocomplete.handle_key_down(
+                                                        event,
+                                                        &this.add_input,
+                                                        &catalog,
+                                                        today_local(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    ) {
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child(Input::new(&self.add_input).small())
+                                            .children(self.add_autocomplete.render_popup(
+                                                "quick-ac",
+                                                on_select,
+                                                on_dismiss,
+                                                cx,
+                                            ))
+                                    })
                                     .child(
                                         Button::new("add-task-btn")
                                             .primary()
@@ -1009,6 +1166,17 @@ impl Render for TodoApp {
                                             .label("Add")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_todo(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("configure-new-task-btn")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::SlidersHorizontal)
+                                            .label("Configure")
+                                            .tooltip("Configure due date, projects, mentions, and tags in a modal")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_task_modal(window, cx);
                                             })),
                                     ),
                             )

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::NaiveDate;
 
@@ -114,35 +114,39 @@ fn split_leading_token(s: &str) -> Option<(&str, &str)> {
     Some((first, rest))
 }
 
-fn parse_kv_tag(token: &str) -> Option<(&str, &str)> {
+pub(crate) fn is_valid_tag_key(key: &str) -> bool {
+    let Some(first) = key.chars().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub(crate) fn is_valid_tag_value(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains(':')
+        && !value.starts_with("//")
+}
+
+pub(crate) fn parse_kv_tag(token: &str) -> Option<(&str, &str)> {
     let (key, value) = token.split_once(':')?;
-    if key.is_empty() || value.is_empty() || value.contains(':') {
-        return None;
-    }
-    if value.starts_with("//") {
-        return None;
-    }
-    let first = key.chars().next()?;
-    if !first.is_ascii_alphanumeric() {
-        return None;
-    }
-    if !key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
+    if !is_valid_tag_key(key) || !is_valid_tag_value(value) {
         return None;
     }
     Some((key, value))
 }
 
-struct ParsedMetadata {
-    projects: Vec<String>,
-    contexts: Vec<String>,
-    tags: Vec<(String, String)>,
-    due_date: Option<NaiveDate>,
+pub(crate) struct ParsedMetadata {
+    pub projects: Vec<String>,
+    pub contexts: Vec<String>,
+    pub tags: Vec<(String, String)>,
+    pub due_date: Option<NaiveDate>,
 }
 
-fn extract_metadata(description: &str) -> ParsedMetadata {
+pub(crate) fn extract_metadata(description: &str) -> ParsedMetadata {
     let mut projects = Vec::new();
     let mut seen_projects = HashSet::new();
     let mut contexts = Vec::new();
@@ -328,6 +332,181 @@ impl TodoItem {
     }
 }
 
+/// Structured, editable representation of a `todo.txt` task for modal editing.
+/// Projects (`+project`), mentions/contexts (`@mention`), and custom `key:value` tags
+/// live directly inside `description`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDraft {
+    pub completed: bool,
+    pub priority: Option<char>,
+    pub completion_date: Option<NaiveDate>,
+    pub creation_date: Option<NaiveDate>,
+    pub due_date: Option<NaiveDate>,
+    pub description: String,
+}
+
+impl TaskDraft {
+    /// Creates an empty, incomplete task draft with optional default priority and creation date.
+    pub fn new_default(default_priority: Option<char>, today: NaiveDate) -> Self {
+        Self {
+            completed: false,
+            priority: default_priority,
+            completion_date: None,
+            creation_date: Some(today),
+            due_date: None,
+            description: String::new(),
+        }
+    }
+
+    /// Parses an existing `TodoItem` into a structured `TaskDraft`.
+    pub fn from_item(item: &TodoItem) -> Self {
+        let mut priority = item.priority;
+        let mut extracted_pri = false;
+        let mut kept_tokens = Vec::new();
+
+        for token in item.description.split_whitespace() {
+            if let Some((key, value)) = parse_kv_tag(token) {
+                if key == "due" && parse_date_token(value).is_some() {
+                    continue;
+                }
+                if item.completed
+                    && priority.is_none()
+                    && !extracted_pri
+                    && key == "pri"
+                    && value.len() == 1
+                    && let Some(ch) = value.chars().next()
+                    && ch.is_ascii_uppercase()
+                {
+                    priority = Some(ch);
+                    extracted_pri = true;
+                    continue;
+                }
+            }
+            kept_tokens.push(token);
+        }
+
+        Self {
+            completed: item.completed,
+            priority,
+            completion_date: item.completion_date,
+            creation_date: item.creation_date,
+            due_date: item.due_date,
+            description: kept_tokens.join(" "),
+        }
+    }
+
+    /// Parses raw quick-add text into a `TaskDraft`, applying default priority and today's
+    /// creation date for incomplete tasks when not already specified.
+    pub fn from_raw_input(raw: &str, default_priority: Option<char>, today: NaiveDate) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::new_default(default_priority, today);
+        }
+        let mut item = TodoItem::parse(0, trimmed);
+        if !item.completed {
+            if item.priority.is_none() {
+                item.priority = default_priority;
+            }
+            if item.creation_date.is_none() {
+                item.creation_date = Some(today);
+            }
+        }
+        Self::from_item(&item)
+    }
+
+    /// Updates completion status and maintains `completion_date`.
+    pub fn set_completed(&mut self, completed: bool, today: NaiveDate) {
+        self.completed = completed;
+        if completed {
+            if self.completion_date.is_none() {
+                self.completion_date = Some(today);
+            }
+        } else {
+            self.completion_date = None;
+        }
+    }
+
+    /// Formats the description body including `due:YYYY-MM-DD` and `pri:X` when applicable.
+    pub fn format_body(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+
+        for token in self.description.split_whitespace() {
+            if let Some((key, value)) = parse_kv_tag(token) {
+                if self.due_date.is_some() && key == "due" && parse_date_token(value).is_some() {
+                    continue;
+                }
+                if self.completed
+                    && self.priority.is_some()
+                    && key == "pri"
+                    && value.len() == 1
+                    && value.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    continue;
+                }
+            }
+            parts.push(token.to_string());
+        }
+
+        if let Some(due) = self.due_date {
+            parts.push(format!("due:{}", due.format("%Y-%m-%d")));
+        }
+        if self.completed
+            && let Some(prio) = self.priority
+        {
+            parts.push(format!("pri:{prio}"));
+        }
+
+        parts.join(" ")
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.format_body().is_empty()
+    }
+
+    /// Formats the complete `todo.txt` line for this draft.
+    pub fn format_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.completed {
+            parts.push("x".to_string());
+            if let Some(comp) = self.completion_date {
+                parts.push(comp.format("%Y-%m-%d").to_string());
+                if let Some(created) = self.creation_date {
+                    parts.push(created.format("%Y-%m-%d").to_string());
+                }
+            } else if let Some(created) = self.creation_date {
+                parts.push(created.format("%Y-%m-%d").to_string());
+            }
+        } else {
+            if let Some(prio) = self.priority {
+                parts.push(format!("({prio})"));
+            }
+            if let Some(created) = self.creation_date {
+                parts.push(created.format("%Y-%m-%d").to_string());
+            }
+        }
+
+        let body = self.format_body();
+        if !body.is_empty() {
+            parts.push(body);
+        }
+
+        parts.join(" ")
+    }
+
+    pub fn to_todo_item(&self, id: usize) -> TodoItem {
+        TodoItem::parse(id, &self.format_line())
+    }
+}
+
+/// Collected projects, mentions/contexts, and tags across a `TodoList` for autocomplete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutocompleteCatalog {
+    pub projects: Vec<String>,
+    pub contexts: Vec<String>,
+    pub tag_keys: Vec<String>,
+    pub tag_values: BTreeMap<String, Vec<String>>,
+}
+
 impl TodoList {
     pub fn parse(content: &str) -> Self {
         let mut list = Self::default();
@@ -406,6 +585,29 @@ impl TodoList {
         Some(id)
     }
 
+    /// Adds a new task from a structured `TaskDraft`.
+    pub fn add_task_from_draft(&mut self, draft: &TaskDraft) -> Option<usize> {
+        if !draft.is_valid() {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.lines.push(TodoLine::Task(draft.to_todo_item(id)));
+        Some(id)
+    }
+
+    /// Replaces an existing task with the contents of a `TaskDraft`.
+    pub fn update_task_from_draft(&mut self, id: usize, draft: &TaskDraft) -> bool {
+        if !draft.is_valid() {
+            return false;
+        }
+        let Some(item) = self.task_by_id_mut(id) else {
+            return false;
+        };
+        *item = draft.to_todo_item(id);
+        true
+    }
+
     /// Toggles completion status, preserving/restoring priority via `pri:X` tag.
     pub fn toggle_complete(&mut self, id: usize, today: NaiveDate) -> bool {
         let Some(item) = self.task_by_id_mut(id) else {
@@ -449,21 +651,6 @@ impl TodoList {
         }
 
         item.refresh_metadata_and_raw();
-        true
-    }
-
-    /// Replaces a task's contents from a raw `todo.txt` line.
-    pub fn update_task_raw(&mut self, id: usize, new_raw: &str) -> bool {
-        let trimmed = new_raw.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let Some(item) = self.task_by_id_mut(id) else {
-            return false;
-        };
-        let mut updated = TodoItem::parse(id, trimmed);
-        updated.raw_line = trimmed.to_string();
-        *item = updated;
         true
     }
 
@@ -544,6 +731,46 @@ impl TodoList {
             }
         }
         map
+    }
+
+    /// Collects sorted, deduplicated projects, contexts, tag keys, and tag values
+    /// across all tasks in the list for inline description autocomplete.
+    pub fn autocomplete_catalog(&self) -> AutocompleteCatalog {
+        let mut projects = BTreeSet::new();
+        let mut contexts = BTreeSet::new();
+        let mut tag_keys = BTreeSet::new();
+        let mut tag_values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for item in self.tasks() {
+            for project in &item.projects {
+                projects.insert(project.clone());
+            }
+            for context in &item.contexts {
+                contexts.insert(context.clone());
+            }
+            for (key, value) in &item.tags {
+                if key == "pri" {
+                    continue;
+                }
+                if key != "due" {
+                    tag_keys.insert(key.clone());
+                }
+                tag_values
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(value.clone());
+            }
+        }
+
+        AutocompleteCatalog {
+            projects: projects.into_iter().collect(),
+            contexts: contexts.into_iter().collect(),
+            tag_keys: tag_keys.into_iter().collect(),
+            tag_values: tag_values
+                .into_iter()
+                .map(|(k, vs)| (k, vs.into_iter().collect()))
+                .collect(),
+        }
     }
 
     pub fn filtered_sorted(
@@ -796,5 +1023,99 @@ x 2026-12-21 Completed +app
                 DescriptionSegment::Text(" now".into()),
             ]
         );
+    }
+
+    #[test]
+    fn task_draft_round_trip_preserves_fields_urls_and_malformed_due() {
+        let incomplete = TodoItem::parse(
+            0,
+            "(A) 2026-12-20 Review https://example.com/pr/1 + and @ +app @alice due:2026-12-31 rec:+1w",
+        );
+        let mut draft = TaskDraft::from_item(&incomplete);
+        assert!(!draft.completed);
+        assert_eq!(draft.priority, Some('A'));
+        assert_eq!(draft.creation_date, Some(d(2026, 12, 20)));
+        assert_eq!(draft.due_date, Some(d(2026, 12, 31)));
+        assert_eq!(
+            draft.description,
+            "Review https://example.com/pr/1 + and @ +app @alice rec:+1w"
+        );
+        assert_eq!(
+            draft.format_line(),
+            "(A) 2026-12-20 Review https://example.com/pr/1 + and @ +app @alice rec:+1w due:2026-12-31"
+        );
+
+        // Changing due_date replaces any inline due:YYYY-MM-DD in description
+        draft.description.push_str(" due:2026-12-28");
+        draft.due_date = Some(d(2027, 1, 5));
+        assert_eq!(
+            draft.format_line(),
+            "(A) 2026-12-20 Review https://example.com/pr/1 + and @ +app @alice rec:+1w due:2027-01-05"
+        );
+
+        let completed = TodoItem::parse(
+            1,
+            "x 2026-12-22 2026-12-20 Ship release +app @work due:soon pri:B",
+        );
+        let mut comp_draft = TaskDraft::from_item(&completed);
+        assert!(comp_draft.completed);
+        assert_eq!(comp_draft.priority, Some('B'));
+        assert_eq!(comp_draft.completion_date, Some(d(2026, 12, 22)));
+        assert_eq!(comp_draft.creation_date, Some(d(2026, 12, 20)));
+        assert_eq!(comp_draft.due_date, None);
+        assert_eq!(
+            comp_draft.description,
+            "Ship release +app @work due:soon"
+        );
+        assert_eq!(
+            comp_draft.format_line(),
+            "x 2026-12-22 2026-12-20 Ship release +app @work due:soon pri:B"
+        );
+
+        comp_draft.set_completed(false, d(2026, 12, 23));
+        assert_eq!(
+            comp_draft.format_line(),
+            "(B) 2026-12-20 Ship release +app @work due:soon"
+        );
+    }
+
+    #[test]
+    fn task_draft_from_raw_input_and_autocomplete_catalog() {
+        let empty = TaskDraft::from_raw_input("   ", Some('C'), d(2026, 12, 23));
+        assert_eq!(empty.priority, Some('C'));
+        assert_eq!(empty.creation_date, Some(d(2026, 12, 23)));
+        assert!(!empty.is_valid());
+
+        let mut draft =
+            TaskDraft::from_raw_input("Call Alice @phone +personal rec:+1w", Some('B'), d(2026, 12, 23));
+        assert_eq!(draft.priority, Some('B'));
+        assert_eq!(draft.creation_date, Some(d(2026, 12, 23)));
+        assert_eq!(draft.description, "Call Alice @phone +personal rec:+1w");
+
+        let mut list = TodoList::default();
+        let id = list.add_task_from_draft(&draft).unwrap();
+        let _ = list
+            .add_task("Deploy +infra @ops rec:+1m t:2026-12-24 due:2026-12-30", None, d(2026, 12, 23))
+            .unwrap();
+
+        let catalog = list.autocomplete_catalog();
+        assert_eq!(catalog.projects, vec!["infra", "personal"]);
+        assert_eq!(catalog.contexts, vec!["ops", "phone"]);
+        assert_eq!(catalog.tag_keys, vec!["rec", "t"]);
+        assert_eq!(
+            catalog.tag_values.get("rec").unwrap(),
+            &vec!["+1m".to_string(), "+1w".to_string()]
+        );
+        assert_eq!(
+            catalog.tag_values.get("due").unwrap(),
+            &vec!["2026-12-30".to_string()]
+        );
+        assert!(!catalog.tag_values.contains_key("pri"));
+
+        draft.priority = Some('A');
+        draft.description = "Call Alice @phone +work".into();
+        assert!(list.update_task_from_draft(id, &draft));
+        assert_eq!(list.task_by_id(id).unwrap().priority, Some('A'));
+        assert_eq!(list.task_by_id(id).unwrap().projects, vec!["work"]);
     }
 }
