@@ -20,6 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::autocomplete::InlineAutocomplete;
+use crate::branding;
 use crate::colors::{context_color, priority_color, project_color};
 use crate::config::{AppConfig, ColorScheme};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
@@ -481,7 +482,11 @@ impl TodoApp {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(Icon::new(IconName::ListTodo).small())
+                            .child(
+                                img(branding::APP_ICON_ASSET_PATH)
+                                    .size(px(18.))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .text_sm()

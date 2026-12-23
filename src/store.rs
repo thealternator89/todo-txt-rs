@@ -226,31 +226,41 @@ mod tests {
 
     #[test]
     fn resolve_path_defaults_to_home_and_respects_overrides() {
-        let home = PathBuf::from("/Users/alice");
-        let cwd = PathBuf::from("/tmp/work");
+        #[cfg(windows)]
+        let (home, cwd, abs_override) = (
+            PathBuf::from(r"C:\Users\alice"),
+            PathBuf::from(r"C:\temp\work"),
+            PathBuf::from(r"C:\opt\todos\work.txt"),
+        );
+        #[cfg(not(windows))]
+        let (home, cwd, abs_override) = (
+            PathBuf::from("/Users/alice"),
+            PathBuf::from("/tmp/work"),
+            PathBuf::from("/opt/todos/work.txt"),
+        );
 
         // Default uses home directory
         assert_eq!(
             resolve_path(None, Some(home.clone()), cwd.clone()),
-            PathBuf::from("/Users/alice/todo.txt")
+            home.join("todo.txt")
         );
 
         // Falls back to cwd if home directory is unavailable
         assert_eq!(
             resolve_path(None, None, cwd.clone()),
-            PathBuf::from("/tmp/work/todo.txt")
+            cwd.join("todo.txt")
         );
 
         // Relative explicit override resolves against cwd
         assert_eq!(
             resolve_path(Some(PathBuf::from("notes/my.txt")), Some(home.clone()), cwd.clone()),
-            PathBuf::from("/tmp/work/notes/my.txt")
+            cwd.join("notes/my.txt")
         );
 
         // Absolute explicit override is preserved as-is
         assert_eq!(
-            resolve_path(Some(PathBuf::from("/opt/todos/work.txt")), Some(home), cwd),
-            PathBuf::from("/opt/todos/work.txt")
+            resolve_path(Some(abs_override.clone()), Some(home), cwd),
+            abs_override
         );
     }
 
