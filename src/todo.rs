@@ -39,6 +39,13 @@ pub enum DescriptionSegment {
     Tag(String, String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatePart {
+    Due(String, NaiveDate),
+    Created(String),
+    Completed(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusFilter {
     #[default]
@@ -335,33 +342,29 @@ impl TodoItem {
         segments
     }
 
-    /// Formats the primary date label (completion/creation) and optional due date for display.
-    pub fn date_parts(&self) -> (Option<String>, Option<(String, NaiveDate)>) {
-        let primary = match (self.completion_date, self.creation_date) {
-            (Some(comp), Some(created)) => Some(format!(
-                "{} (created {})",
-                comp.format("%Y-%m-%d"),
+    /// Formats the task's due, creation, and completion dates for display.
+    pub fn date_parts(&self) -> Vec<DatePart> {
+        let mut parts = Vec::new();
+        if !self.completed
+            && let Some(due) = self.due_date
+        {
+            parts.push(DatePart::Due(format!("Due: {}", due.format("%Y-%m-%d")), due));
+        }
+        if let Some(created) = self.creation_date {
+            parts.push(DatePart::Created(format!(
+                "Created: {}",
                 created.format("%Y-%m-%d")
-            )),
-            (Some(comp), None) => Some(comp.format("%Y-%m-%d").to_string()),
-            (None, Some(created)) => Some(created.format("%Y-%m-%d").to_string()),
-            (None, None) => None,
-        };
-
-        let due = if !self.completed {
-            self.due_date.map(|d| {
-                let text = if self.creation_date.is_some() {
-                    format!("(due {})", d.format("%Y-%m-%d"))
-                } else {
-                    format!("due {}", d.format("%Y-%m-%d"))
-                };
-                (text, d)
-            })
-        } else {
-            None
-        };
-
-        (primary, due)
+            )));
+        }
+        if self.completed
+            && let Some(comp) = self.completion_date
+        {
+            parts.push(DatePart::Completed(format!(
+                "Completed: {}",
+                comp.format("%Y-%m-%d")
+            )));
+        }
+        parts
     }
 
     /// Returns `true` if this incomplete task is due today or overdue (`due <= today`).
@@ -1241,26 +1244,47 @@ x 2026-12-23 Completed soon due:2026-12-26
         let incomplete_both = TodoItem::parse(1, "2026-12-20 Buy milk due:2026-12-31");
         assert_eq!(
             incomplete_both.date_parts(),
-            (
-                Some("2026-12-20".to_string()),
-                Some(("(due 2026-12-31)".to_string(), d(2026, 12, 31))),
-            )
+            vec![
+                DatePart::Due("Due: 2026-12-31".to_string(), d(2026, 12, 31)),
+                DatePart::Created("Created: 2026-12-20".to_string()),
+            ]
         );
 
         let incomplete_due_only = TodoItem::parse(2, "Buy milk due:2026-12-31");
         assert_eq!(
             incomplete_due_only.date_parts(),
-            (
-                None,
-                Some(("due 2026-12-31".to_string(), d(2026, 12, 31))),
-            )
+            vec![DatePart::Due(
+                "Due: 2026-12-31".to_string(),
+                d(2026, 12, 31)
+            )]
         );
 
+        let incomplete_created_only = TodoItem::parse(3, "2026-12-20 Buy milk");
+        assert_eq!(
+            incomplete_created_only.date_parts(),
+            vec![DatePart::Created("Created: 2026-12-20".to_string())]
+        );
+
+        let incomplete_none = TodoItem::parse(4, "Buy milk");
+        assert!(incomplete_none.date_parts().is_empty());
+
         let completed_with_due =
-            TodoItem::parse(3, "x 2026-12-23 2026-12-20 Buy milk due:2026-12-31");
+            TodoItem::parse(5, "x 2026-12-23 2026-12-20 Buy milk due:2026-12-31");
         assert_eq!(
             completed_with_due.date_parts(),
-            (Some("2026-12-23 (created 2026-12-20)".to_string()), None)
+            vec![
+                DatePart::Created("Created: 2026-12-20".to_string()),
+                DatePart::Completed("Completed: 2026-12-23".to_string()),
+            ]
         );
+
+        let completed_only = TodoItem::parse(6, "x 2026-12-23 Buy milk");
+        assert_eq!(
+            completed_only.date_parts(),
+            vec![DatePart::Completed("Completed: 2026-12-23".to_string())]
+        );
+
+        let completed_none = TodoItem::parse(7, "x Buy milk");
+        assert!(completed_none.date_parts().is_empty());
     }
 }

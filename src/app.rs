@@ -25,7 +25,10 @@ use crate::colors::{context_color, priority_color, project_color};
 use crate::config::{AppConfig, ColorScheme};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore};
-use crate::todo::{DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoCounts, TodoItem, TodoList};
+use crate::todo::{
+    DatePart, DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoCounts, TodoItem,
+    TodoList,
+};
 
 #[derive(Debug, Clone)]
 enum SyncStatus {
@@ -828,8 +831,7 @@ impl TodoApp {
         let theme = cx.theme();
         let task_id = task.id;
         let segments = task.description_segments();
-        let (primary_date, due_date) = task.date_parts();
-        let has_dates = primary_date.is_some() || due_date.is_some();
+        let date_parts = task.date_parts();
 
         let row_bg = if task.completed {
             theme.background
@@ -986,19 +988,16 @@ impl TodoApp {
                                 }
                             })),
                     )
-                    .when(has_dates, |col| {
-                        col.child(
-                            h_flex()
-                                .gap_1()
-                                .text_xs()
-                                .when_some(primary_date, |row, date_str| {
-                                    row.child(
-                                        div()
-                                            .text_color(theme.muted_foreground)
-                                            .child(date_str),
-                                    )
-                                })
-                                .when_some(due_date, |row, (due_str, due)| {
+                    .when(!date_parts.is_empty(), |col| {
+                        let mut row = h_flex().flex_wrap().items_center().gap_1().text_xs();
+                        for (idx, part) in date_parts.into_iter().enumerate() {
+                            if idx > 0 {
+                                row = row.child(
+                                    div().text_color(theme.muted_foreground).child("·"),
+                                );
+                            }
+                            row = row.child(match part {
+                                DatePart::Due(text, due) => {
                                     let due_color = if due < today {
                                         theme.danger
                                     } else if due == today {
@@ -1006,9 +1005,14 @@ impl TodoApp {
                                     } else {
                                         theme.muted_foreground
                                     };
-                                    row.child(div().text_color(due_color).child(due_str))
-                                }),
-                        )
+                                    div().text_color(due_color).child(text)
+                                }
+                                DatePart::Created(text) | DatePart::Completed(text) => {
+                                    div().text_color(theme.muted_foreground).child(text)
+                                }
+                            });
+                        }
+                        col.child(row)
                     }),
             )
             .child(
