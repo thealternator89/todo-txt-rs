@@ -162,6 +162,7 @@ impl FileWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::todo::ReorderTarget;
     use chrono::NaiveDate;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -262,6 +263,31 @@ mod tests {
             resolve_path(Some(abs_override.clone()), Some(home), cwd),
             abs_override
         );
+    }
+
+    #[test]
+    fn move_task_persists_to_disk_and_reloads_in_new_order() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("todo.txt");
+        fs::write(&path, "Alpha\n\nBeta\nGamma\n").unwrap();
+
+        let mut store = TodoStore::new(path.clone());
+        let mut list = store.load().unwrap();
+        let ids: Vec<usize> = list.tasks().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 3);
+
+        assert!(list.move_task(ids[2], ReorderTarget::Before(ids[0])));
+        store.save(&list).unwrap();
+
+        // Self-write echo must be suppressed
+        assert_eq!(store.reload_if_changed().unwrap(), None);
+
+        // Fresh store loads the reordered file
+        let mut fresh = TodoStore::new(path);
+        let reloaded = fresh.load().unwrap();
+        let descs: Vec<&str> = reloaded.tasks().map(|t| t.description.as_str()).collect();
+        assert_eq!(descs, vec!["Gamma", "Alpha", "Beta"]);
+        assert_eq!(reloaded.to_file_string(), "Gamma\nAlpha\n\nBeta\n");
     }
 
     trait RecvTimeoutExt<T> {

@@ -65,6 +65,12 @@ pub enum SortOrder {
     FileOrder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReorderTarget {
+    Before(usize),
+    After(usize),
+}
+
 impl SortOrder {
     pub fn label(self) -> &'static str {
         match self {
@@ -740,6 +746,48 @@ impl TodoList {
         before - self.lines.len()
     }
 
+    /// Moves the task `id` before or after `target` in `self.lines`, preserving
+    /// task IDs, `raw_line`s, and `TodoLine::Blank` lines. Returns `true` if the
+    /// order changed.
+    pub fn move_task(&mut self, id: usize, target: ReorderTarget) -> bool {
+        let Some(src_idx) = self
+            .lines
+            .iter()
+            .position(|line| matches!(line, TodoLine::Task(item) if item.id == id))
+        else {
+            return false;
+        };
+
+        let target_id = match target {
+            ReorderTarget::Before(tid) | ReorderTarget::After(tid) => tid,
+        };
+        if target_id == id {
+            return false;
+        }
+
+        let Some(dst_idx) = self
+            .lines
+            .iter()
+            .position(|line| matches!(line, TodoLine::Task(item) if item.id == target_id))
+        else {
+            return false;
+        };
+
+        let adjusted_dst = if src_idx < dst_idx { dst_idx - 1 } else { dst_idx };
+        let insert_idx = match target {
+            ReorderTarget::Before(_) => adjusted_dst,
+            ReorderTarget::After(_) => adjusted_dst + 1,
+        };
+
+        if insert_idx == src_idx {
+            return false;
+        }
+
+        let line = self.lines.remove(src_idx);
+        self.lines.insert(insert_idx, line);
+        true
+    }
+
     pub fn counts(&self, today: NaiveDate) -> TodoCounts {
         let mut counts = TodoCounts::default();
         for item in self.tasks() {
@@ -870,27 +918,26 @@ impl TodoList {
             })
             .collect();
 
-        items.sort_by(|a, b| match sort_order {
-            SortOrder::Priority => a
-                .completed
-                .cmp(&b.completed)
-                .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
-                .then_with(|| opt_date_asc(a.due_date).cmp(&opt_date_asc(b.due_date)))
-                .then_with(|| a.id.cmp(&b.id)),
-            SortOrder::DueDate => a
-                .completed
-                .cmp(&b.completed)
-                .then_with(|| opt_date_asc(a.due_date).cmp(&opt_date_asc(b.due_date)))
-                .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
-                .then_with(|| a.id.cmp(&b.id)),
-            SortOrder::CreatedDate => a
-                .completed
-                .cmp(&b.completed)
-                .then_with(|| b.creation_date.cmp(&a.creation_date))
-                .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
-                .then_with(|| a.id.cmp(&b.id)),
-            SortOrder::FileOrder => a.id.cmp(&b.id),
-        });
+        if sort_order != SortOrder::FileOrder {
+            items.sort_by(|a, b| match sort_order {
+                SortOrder::Priority => a
+                    .completed
+                    .cmp(&b.completed)
+                    .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
+                    .then_with(|| opt_date_asc(a.due_date).cmp(&opt_date_asc(b.due_date))),
+                SortOrder::DueDate => a
+                    .completed
+                    .cmp(&b.completed)
+                    .then_with(|| opt_date_asc(a.due_date).cmp(&opt_date_asc(b.due_date)))
+                    .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority))),
+                SortOrder::CreatedDate => a
+                    .completed
+                    .cmp(&b.completed)
+                    .then_with(|| b.creation_date.cmp(&a.creation_date))
+                    .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority))),
+                SortOrder::FileOrder => unreachable!(),
+            });
+        }
 
         items
     }
@@ -1286,5 +1333,122 @@ x 2026-12-23 Completed soon due:2026-12-26
 
         let completed_none = TodoItem::parse(7, "x Buy milk");
         assert!(completed_none.date_parts().is_empty());
+    }
+
+    #[test]
+    fn move_task_reorders_file_order_and_preserves_blank_lines() {
+        let content = "First\n\nSecond\nThird\nFourth\n";
+        let mut list = TodoList::parse(content);
+        let ids: Vec<usize> = list.tasks().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 4);
+        let (id0, id1, id2, id3) = (ids[0], ids[1], ids[2], ids[3]);
+
+        // No-op cases (self, adjacent tasks with no blank line between them, nonexistent IDs)
+        assert!(!list.move_task(id0, ReorderTarget::Before(id0)));
+        assert!(!list.move_task(id1, ReorderTarget::Before(id2)));
+        assert!(!list.move_task(id2, ReorderTarget::After(id1)));
+        assert!(!list.move_task(999, ReorderTarget::Before(id0)));
+        assert!(!list.move_task(id0, ReorderTarget::Before(999)));
+
+        // Move Fourth to top (Before First)
+        assert!(list.move_task(id3, ReorderTarget::Before(id0)));
+        assert_eq!(
+            list.to_file_string(),
+            "Fourth\nFirst\n\nSecond\nThird\n"
+        );
+
+        // Move First to bottom (After Third)
+        assert!(list.move_task(id0, ReorderTarget::After(id2)));
+        assert_eq!(
+            list.to_file_string(),
+            "Fourth\n\nSecond\nThird\nFirst\n"
+        );
+
+        // Move Second after Third
+        assert!(list.move_task(id1, ReorderTarget::After(id2)));
+        assert_eq!(
+            list.to_file_string(),
+            "Fourth\n\nThird\nSecond\nFirst\n"
+        );
+
+        // Move First before Third
+        assert!(list.move_task(id0, ReorderTarget::Before(id2)));
+        assert_eq!(
+            list.to_file_string(),
+            "Fourth\n\nFirst\nThird\nSecond\n"
+        );
+
+        // FileOrder sorting reflects the updated line order, not original IDs
+        let today = d(2026, 12, 23);
+        let file_ordered: Vec<&str> = list
+            .filtered_sorted(
+                StatusFilter::All,
+                None,
+                None,
+                None,
+                "",
+                SortOrder::FileOrder,
+                today,
+            )
+            .into_iter()
+            .map(|t| t.description.as_str())
+            .collect();
+        assert_eq!(file_ordered, vec!["Fourth", "First", "Third", "Second"]);
+
+        // Priority sorting tie-breaker also follows the updated file order
+        let prio_ordered: Vec<&str> = list
+            .filtered_sorted(
+                StatusFilter::All,
+                None,
+                None,
+                None,
+                "",
+                SortOrder::Priority,
+                today,
+            )
+            .into_iter()
+            .map(|t| t.description.as_str())
+            .collect();
+        assert_eq!(prio_ordered, vec!["Fourth", "First", "Third", "Second"]);
+    }
+
+    #[test]
+    fn move_task_while_filtered_reorders_without_disturbing_hidden_tasks() {
+        let content = "\
+Task A +app
+Hidden 1 +other
+Task B +app
+Hidden 2 +other
+Task C +app
+";
+        let mut list = TodoList::parse(content);
+        let today = d(2026, 12, 23);
+        let app_ids: Vec<usize> = list
+            .filtered_sorted(
+                StatusFilter::All,
+                Some("app"),
+                None,
+                None,
+                "",
+                SortOrder::FileOrder,
+                today,
+            )
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(app_ids.len(), 3);
+
+        // Move Task C before Task A
+        assert!(list.move_task(app_ids[2], ReorderTarget::Before(app_ids[0])));
+        assert_eq!(
+            list.to_file_string(),
+            "\
+Task C +app
+Task A +app
+Hidden 1 +other
+Task B +app
+Hidden 2 +other
+"
+        );
     }
 }

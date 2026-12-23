@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,6 +11,7 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::{ElementExt as _, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
@@ -26,8 +27,8 @@ use crate::config::{AppConfig, ColorScheme};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore};
 use crate::todo::{
-    DatePart, DescriptionSegment, SortOrder, StatusFilter, TaskDraft, TodoCounts, TodoItem,
-    TodoList,
+    DatePart, DescriptionSegment, ReorderTarget, SortOrder, StatusFilter, TaskDraft, TodoCounts,
+    TodoItem, TodoList,
 };
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,98 @@ fn today_local() -> NaiveDate {
     Local::now().date_naive()
 }
 
+#[derive(Clone)]
+struct DragTask {
+    task_id: usize,
+    label: String,
+    priority: Option<char>,
+    completed: bool,
+}
+
+impl Render for DragTask {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.colors.list)
+            .opacity(0.92)
+            .shadow_md()
+            .max_w(px(420.))
+            .child(
+                Icon::new(IconName::GripVertical)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .when(!self.completed, |row| {
+                row.when_some(self.priority, |row, prio| {
+                    row.child(
+                        Tag::color(priority_color(prio))
+                            .rounded_full()
+                            .font_semibold()
+                            .child(prio.to_string()),
+                    )
+                })
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .truncate()
+                    .when(self.completed, |el| {
+                        el.line_through().text_color(theme.muted_foreground)
+                    })
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowDragContext {
+    vis_idx: usize,
+    visible_len: usize,
+    is_file_order: bool,
+    active_drag_id: Option<usize>,
+    active_drop_gap: Option<usize>,
+}
+
+fn compute_drop_gap(
+    rows: &[(usize, Bounds<Pixels>)],
+    pointer_y: Pixels,
+    dragged_id: usize,
+) -> Option<usize> {
+    let drag_idx = rows.iter().position(|(id, _)| *id == dragged_id)?;
+    let mut gap = 0;
+    for (_, bounds) in rows {
+        if pointer_y < bounds.center().y {
+            break;
+        }
+        gap += 1;
+    }
+    if gap == drag_idx || gap == drag_idx + 1 {
+        None
+    } else {
+        Some(gap)
+    }
+}
+
+fn drop_gap_target(rows: &[(usize, Bounds<Pixels>)], gap: usize) -> Option<ReorderTarget> {
+    if rows.is_empty() {
+        return None;
+    }
+    if gap < rows.len() {
+        Some(ReorderTarget::Before(rows[gap].0))
+    } else if gap == rows.len() {
+        Some(ReorderTarget::After(rows[rows.len() - 1].0))
+    } else {
+        None
+    }
+}
+
 pub struct TodoApp {
     config: AppConfig,
     store: TodoStore,
@@ -70,6 +163,9 @@ pub struct TodoApp {
     selected_context: Option<String>,
     selected_priority: Option<char>,
     sort_order: SortOrder,
+    row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+    dragging_task_id: Option<usize>,
+    drag_drop_gap: Option<usize>,
     sync_status: SyncStatus,
     _watcher: Option<FileWatcher>,
     _watch_task: Option<Task<()>>,
@@ -140,6 +236,9 @@ impl TodoApp {
             selected_context: None,
             selected_priority: None,
             sort_order: SortOrder::Priority,
+            row_bounds: Rc::new(RefCell::new(Vec::new())),
+            dragging_task_id: None,
+            drag_drop_gap: None,
             sync_status,
             _watcher: None,
             _watch_task: None,
@@ -181,11 +280,17 @@ impl TodoApp {
         }
     }
 
+    fn clear_drag_state(&mut self) {
+        self.dragging_task_id = None;
+        self.drag_drop_gap = None;
+    }
+
     fn handle_external_change(&mut self, cx: &mut Context<Self>) {
         match self.store.reload_if_changed() {
             Ok(Some(new_list)) => {
                 self.todos = new_list;
                 self.add_autocomplete.clear();
+                self.clear_drag_state();
                 self.sync_status = SyncStatus::Reloaded(now_hms());
                 cx.notify();
             }
@@ -452,6 +557,7 @@ impl TodoApp {
     fn switch_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.store = TodoStore::new(path);
         self.add_autocomplete.clear();
+        self.clear_drag_state();
         self.status_filter = StatusFilter::All;
         self.selected_project = None;
         self.selected_context = None;
@@ -826,12 +932,22 @@ impl TodoApp {
         &self,
         task: &TodoItem,
         today: NaiveDate,
+        drag_ctx: RowDragContext,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let task_id = task.id;
         let segments = task.description_segments();
         let date_parts = task.date_parts();
+        let is_dragging_self =
+            drag_ctx.is_file_order && drag_ctx.active_drag_id == Some(task_id);
+        let show_top_indicator =
+            drag_ctx.is_file_order && drag_ctx.active_drop_gap == Some(drag_ctx.vis_idx);
+        let show_bottom_indicator = drag_ctx.is_file_order
+            && drag_ctx.vis_idx + 1 == drag_ctx.visible_len
+            && drag_ctx.active_drop_gap == Some(drag_ctx.visible_len);
+        let row_bounds = self.row_bounds.clone();
+        let app_entity = cx.entity();
 
         let row_bg = if task.completed {
             theme.background
@@ -841,6 +957,7 @@ impl TodoApp {
 
         h_flex()
             .id(("todo-row", task_id))
+            .relative()
             .w_full()
             .items_center()
             .gap_2p5()
@@ -850,7 +967,18 @@ impl TodoApp {
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .bg(row_bg)
+            .when(is_dragging_self, |el| el.opacity(0.45))
             .hover(|s| s.bg(theme.list_hover))
+            .when(drag_ctx.is_file_order, |el| {
+                el.on_prepaint(move |bounds, _, _| {
+                    let mut slots = row_bounds.borrow_mut();
+                    if let Some(slot) = slots.get_mut(drag_ctx.vis_idx)
+                        && slot.0 == task_id
+                    {
+                        slot.1 = bounds;
+                    }
+                })
+            })
             .child(
                 Checkbox::new(("todo-check", task_id))
                     .checked(task.completed)
@@ -1040,16 +1168,81 @@ impl TodoApp {
                             })),
                     ),
             )
+            .when(drag_ctx.is_file_order, |el| {
+                el.child(
+                    div()
+                        .id(("todo-grip", task_id))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .px_0p5()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_grab()
+                        .text_color(theme.muted_foreground.opacity(0.6))
+                        .hover(|s| s.text_color(theme.foreground))
+                        .tooltip(|window, cx| Tooltip::new("Drag to reorder").build(window, cx))
+                        .child(Icon::new(IconName::GripVertical).small())
+                        .on_drag(
+                            DragTask {
+                                task_id,
+                                label: task.description.clone(),
+                                priority: task.priority,
+                                completed: task.completed,
+                            },
+                            move |drag, _offset, _window, cx| {
+                                cx.stop_propagation();
+                                app_entity.update(cx, |this, cx| {
+                                    this.dragging_task_id = Some(drag.task_id);
+                                    this.drag_drop_gap = None;
+                                    cx.notify();
+                                });
+                                cx.new(|_| drag.clone())
+                            },
+                        ),
+                )
+            })
+            .when(show_top_indicator, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(-4.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.drag_border),
+                )
+            })
+            .when(show_bottom_indicator, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(-4.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.drag_border),
+                )
+            })
     }
 }
 
 impl Render for TodoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() && (self.dragging_task_id.is_some() || self.drag_drop_gap.is_some())
+        {
+            self.clear_drag_state();
+        }
+
         let theme = cx.theme().clone();
         let today = today_local();
         let counts = self.todos.counts(today);
         let query = self.search_input.read(cx).value().to_string();
         let has_filters = self.has_active_filters(cx);
+        let is_file_order = self.sort_order == SortOrder::FileOrder;
 
         let visible_tasks: Vec<TodoItem> = self
             .todos
@@ -1230,6 +1423,7 @@ impl Render for TodoApp {
                                             .label(format!("Sort: {}", self.sort_order.label()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.sort_order = this.sort_order.next();
+                                                this.clear_drag_state();
                                                 cx.notify();
                                             })),
                                     )
@@ -1249,52 +1443,140 @@ impl Render for TodoApp {
                             // Scrollable Task List
                             .child(
                                 div()
-                                    .id("todo-list")
+                                    .id("todo-list-drop-zone")
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scrollbar()
-                                    .child(if visible_tasks.is_empty() {
-                                        v_flex()
+                                    .when(is_file_order && visible_count > 0, |zone| {
+                                        zone.on_drag_move::<DragTask>(cx.listener(
+                                            |this, e: &DragMoveEvent<DragTask>, _, cx| {
+                                                if this.sort_order != SortOrder::FileOrder {
+                                                    return;
+                                                }
+                                                let drag_id = e.drag(cx).task_id;
+                                                let gap = if e.bounds.contains(&e.event.position) {
+                                                    compute_drop_gap(
+                                                        &this.row_bounds.borrow(),
+                                                        e.event.position.y,
+                                                        drag_id,
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                if this.drag_drop_gap != gap
+                                                    || this.dragging_task_id != Some(drag_id)
+                                                {
+                                                    this.dragging_task_id = Some(drag_id);
+                                                    this.drag_drop_gap = gap;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .on_drop::<DragTask>(cx.listener(
+                                            |this, drag: &DragTask, _, cx| {
+                                                let gap = this.drag_drop_gap.take();
+                                                this.dragging_task_id = None;
+                                                if this.sort_order != SortOrder::FileOrder {
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let moved = gap
+                                                    .and_then(|g| {
+                                                        drop_gap_target(
+                                                            &this.row_bounds.borrow(),
+                                                            g,
+                                                        )
+                                                    })
+                                                    .is_some_and(|target| {
+                                                        this.todos.move_task(drag.task_id, target)
+                                                    });
+                                                if moved {
+                                                    this.persist(cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id("todo-list")
                                             .size_full()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .py_12()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(if counts.total == 0 {
-                                                        "No tasks in this todo.txt yet. Add one above or edit the file externally."
-                                                    } else {
-                                                        "No tasks match the current filters."
-                                                    }),
-                                            )
-                                            .when(has_filters, |el| {
-                                                el.child(
-                                                    Button::new("empty-clear-filters")
-                                                        .outline()
-                                                        .small()
-                                                        .label("Clear filters")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.clear_all_filters(window, cx);
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .into_any_element()
-                                    } else {
-                                        let mut rows = Vec::with_capacity(visible_tasks.len());
-                                        for task in &visible_tasks {
-                                            rows.push(self.render_task_row(task, today, cx));
-                                        }
-                                        v_flex()
-                                            .gap_1p5()
-                                            .pr_2()
-                                            .children(rows)
-                                            .into_any_element()
-                                    }),
+                                            .overflow_y_scrollbar()
+                                            .child(if visible_tasks.is_empty() {
+                                                self.row_bounds.borrow_mut().clear();
+                                                v_flex()
+                                                    .size_full()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_2()
+                                                    .py_12()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(if counts.total == 0 {
+                                                                "No tasks in this todo.txt yet. Add one above or edit the file externally."
+                                                            } else {
+                                                                "No tasks match the current filters."
+                                                            }),
+                                                    )
+                                                    .when(has_filters, |el| {
+                                                        el.child(
+                                                            Button::new("empty-clear-filters")
+                                                                .outline()
+                                                                .small()
+                                                                .label("Clear filters")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.clear_all_filters(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .into_any_element()
+                                            } else {
+                                                if is_file_order {
+                                                    let mut slots = self.row_bounds.borrow_mut();
+                                                    slots.clear();
+                                                    slots.extend(
+                                                        visible_tasks
+                                                            .iter()
+                                                            .map(|t| (t.id, Bounds::default())),
+                                                    );
+                                                } else {
+                                                    self.row_bounds.borrow_mut().clear();
+                                                }
+
+                                                let active_drag_id = self.dragging_task_id;
+                                                let active_drop_gap = self.drag_drop_gap;
+                                                let mut rows =
+                                                    Vec::with_capacity(visible_tasks.len());
+                                                for (vis_idx, task) in
+                                                    visible_tasks.iter().enumerate()
+                                                {
+                                                    rows.push(self.render_task_row(
+                                                        task,
+                                                        today,
+                                                        RowDragContext {
+                                                            vis_idx,
+                                                            visible_len: visible_count,
+                                                            is_file_order,
+                                                            active_drag_id,
+                                                            active_drop_gap,
+                                                        },
+                                                        cx,
+                                                    ));
+                                                }
+                                                v_flex()
+                                                    .gap_1p5()
+                                                    .py_1()
+                                                    .pr_2()
+                                                    .children(rows)
+                                                    .into_any_element()
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -1321,5 +1603,63 @@ impl Render for TodoApp {
                         self.sync_status.label()
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_bounds(id: usize, top: f32, height: f32) -> (usize, Bounds<Pixels>) {
+        (
+            id,
+            Bounds::new(point(px(0.), px(top)), size(px(400.), px(height))),
+        )
+    }
+
+    #[::core::prelude::v1::test]
+    fn compute_drop_gap_resolves_top_middle_bottom_and_noops() {
+        // 3 rows: [0..40], [46..86], [92..132] (centers at 20, 66, 112)
+        let rows = vec![
+            row_bounds(10, 0., 40.),
+            row_bounds(20, 46., 40.),
+            row_bounds(30, 92., 40.),
+        ];
+
+        // Dragging first item (id=10, idx=0): gaps 0 and 1 are no-ops
+        assert_eq!(compute_drop_gap(&rows, px(5.), 10), None);
+        assert_eq!(compute_drop_gap(&rows, px(50.), 10), None);
+        assert_eq!(compute_drop_gap(&rows, px(70.), 10), Some(2));
+        assert_eq!(compute_drop_gap(&rows, px(120.), 10), Some(3));
+
+        // Dragging last item (id=30, idx=2): gaps 2 and 3 are no-ops
+        assert_eq!(compute_drop_gap(&rows, px(10.), 30), Some(0));
+        assert_eq!(compute_drop_gap(&rows, px(50.), 30), Some(1));
+        assert_eq!(compute_drop_gap(&rows, px(70.), 30), None);
+        assert_eq!(compute_drop_gap(&rows, px(120.), 30), None);
+
+        // Single-item list has no valid move
+        let single = vec![row_bounds(10, 0., 40.)];
+        assert_eq!(compute_drop_gap(&single, px(5.), 10), None);
+        assert_eq!(compute_drop_gap(&single, px(35.), 10), None);
+
+        // Unknown dragged id
+        assert_eq!(compute_drop_gap(&rows, px(10.), 999), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn drop_gap_target_maps_gaps_to_reorder_targets() {
+        let rows = vec![
+            row_bounds(10, 0., 40.),
+            row_bounds(20, 46., 40.),
+            row_bounds(30, 92., 40.),
+        ];
+
+        assert_eq!(drop_gap_target(&rows, 0), Some(ReorderTarget::Before(10)));
+        assert_eq!(drop_gap_target(&rows, 1), Some(ReorderTarget::Before(20)));
+        assert_eq!(drop_gap_target(&rows, 2), Some(ReorderTarget::Before(30)));
+        assert_eq!(drop_gap_target(&rows, 3), Some(ReorderTarget::After(30)));
+        assert_eq!(drop_gap_target(&rows, 4), None);
+        assert_eq!(drop_gap_target(&[], 0), None);
     }
 }
