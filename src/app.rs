@@ -812,16 +812,8 @@ impl TodoApp {
         let theme = cx.theme();
         let task_id = task.id;
         let segments = task.description_segments();
-        let date_label = match (task.completion_date, task.creation_date) {
-            (Some(comp), Some(created)) => Some(format!(
-                "{} (created {})",
-                comp.format("%Y-%m-%d"),
-                created.format("%Y-%m-%d")
-            )),
-            (Some(comp), None) => Some(comp.format("%Y-%m-%d").to_string()),
-            (None, Some(created)) => Some(created.format("%Y-%m-%d").to_string()),
-            (None, None) => None,
-        };
+        let (primary_date, due_date) = task.date_parts();
+        let has_dates = primary_date.is_some() || due_date.is_some();
 
         let row_bg = if task.completed {
             theme.background
@@ -897,93 +889,109 @@ impl TodoApp {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
-                            .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
+                            .children(segments.into_iter().enumerate().filter_map(|(seg_idx, seg)| {
                                 match seg {
-                                    DescriptionSegment::Text(text) => div()
-                                        .text_sm()
-                                        .when(task.completed, |el| {
-                                            el.line_through()
-                                                .text_color(theme.muted_foreground)
-                                        })
-                                        .child(text)
-                                        .into_any_element(),
+                                    DescriptionSegment::Text(text) => Some(
+                                        div()
+                                            .text_sm()
+                                            .when(task.completed, |el| {
+                                                el.line_through()
+                                                    .text_color(theme.muted_foreground)
+                                            })
+                                            .child(text)
+                                            .into_any_element(),
+                                    ),
                                     DescriptionSegment::Project(project) => {
                                         let p_clone = project.clone();
                                         let color = project_color(&project);
-                                        div()
-                                            .id(("seg-proj", task_id * 1000 + seg_idx))
-                                            .cursor_pointer()
-                                            .child(
-                                                Tag::color(color)
-                                                    .rounded_full()
-                                                    .child(format!("+{project}")),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.selected_project.as_deref()
-                                                    == Some(p_clone.as_str())
-                                                {
-                                                    this.selected_project = None;
-                                                } else {
-                                                    this.selected_project = Some(p_clone.clone());
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .into_any_element()
+                                        Some(
+                                            div()
+                                                .id(("seg-proj", task_id * 1000 + seg_idx))
+                                                .cursor_pointer()
+                                                .child(
+                                                    Tag::color(color)
+                                                        .rounded_full()
+                                                        .child(format!("+{project}")),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.selected_project.as_deref()
+                                                        == Some(p_clone.as_str())
+                                                    {
+                                                        this.selected_project = None;
+                                                    } else {
+                                                        this.selected_project =
+                                                            Some(p_clone.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element(),
+                                        )
                                     }
                                     DescriptionSegment::Context(context) => {
                                         let c_clone = context.clone();
                                         let color = context_color(&context);
-                                        div()
-                                            .id(("seg-ctx", task_id * 1000 + seg_idx))
-                                            .cursor_pointer()
-                                            .child(
-                                                Tag::color(color)
-                                                    .rounded_full()
-                                                    .child(format!("@{context}")),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.selected_context.as_deref()
-                                                    == Some(c_clone.as_str())
-                                                {
-                                                    this.selected_context = None;
-                                                } else {
-                                                    this.selected_context = Some(c_clone.clone());
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .into_any_element()
+                                        Some(
+                                            div()
+                                                .id(("seg-ctx", task_id * 1000 + seg_idx))
+                                                .cursor_pointer()
+                                                .child(
+                                                    Tag::color(color)
+                                                        .rounded_full()
+                                                        .child(format!("@{context}")),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.selected_context.as_deref()
+                                                        == Some(c_clone.as_str())
+                                                    {
+                                                        this.selected_context = None;
+                                                    } else {
+                                                        this.selected_context =
+                                                            Some(c_clone.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element(),
+                                        )
                                     }
                                     DescriptionSegment::Tag(key, value) => {
-                                        let tag = if key == "due" {
-                                            if let Ok(due) =
-                                                NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                                            {
-                                                if !task.completed && due < today {
-                                                    Tag::danger()
-                                                } else if !task.completed && due == today {
-                                                    Tag::warning()
-                                                } else {
-                                                    Tag::secondary()
-                                                }
-                                            } else {
-                                                Tag::secondary()
-                                            }
+                                        if key == "due"
+                                            && NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok()
+                                        {
+                                            None
                                         } else {
-                                            Tag::secondary()
-                                        };
-                                        tag.rounded_full()
-                                            .child(format!("{key}:{value}"))
-                                            .into_any_element()
+                                            Some(
+                                                Tag::secondary()
+                                                    .rounded_full()
+                                                    .child(format!("{key}:{value}"))
+                                                    .into_any_element(),
+                                            )
+                                        }
                                     }
                                 }
                             })),
                     )
-                    .when_some(date_label, |col, date_str| {
+                    .when(has_dates, |col| {
                         col.child(
-                            div()
+                            h_flex()
+                                .gap_1()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(date_str),
+                                .when_some(primary_date, |row, date_str| {
+                                    row.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(date_str),
+                                    )
+                                })
+                                .when_some(due_date, |row, (due_str, due)| {
+                                    let due_color = if due < today {
+                                        theme.danger
+                                    } else if due == today {
+                                        theme.warning
+                                    } else {
+                                        theme.muted_foreground
+                                    };
+                                    row.child(div().text_color(due_color).child(due_str))
+                                }),
                         )
                     }),
             )

@@ -330,6 +330,35 @@ impl TodoItem {
 
         segments
     }
+
+    /// Formats the primary date label (completion/creation) and optional due date for display.
+    pub fn date_parts(&self) -> (Option<String>, Option<(String, NaiveDate)>) {
+        let primary = match (self.completion_date, self.creation_date) {
+            (Some(comp), Some(created)) => Some(format!(
+                "{} (created {})",
+                comp.format("%Y-%m-%d"),
+                created.format("%Y-%m-%d")
+            )),
+            (Some(comp), None) => Some(comp.format("%Y-%m-%d").to_string()),
+            (None, Some(created)) => Some(created.format("%Y-%m-%d").to_string()),
+            (None, None) => None,
+        };
+
+        let due = if !self.completed {
+            self.due_date.map(|d| {
+                let text = if self.creation_date.is_some() {
+                    format!("(due {})", d.format("%Y-%m-%d"))
+                } else {
+                    format!("due {}", d.format("%Y-%m-%d"))
+                };
+                (text, d)
+            })
+        } else {
+            None
+        };
+
+        (primary, due)
+    }
 }
 
 /// Structured, editable representation of a `todo.txt` task for modal editing.
@@ -1117,5 +1146,33 @@ x 2026-12-21 Completed +app
         assert!(list.update_task_from_draft(id, &draft));
         assert_eq!(list.task_by_id(id).unwrap().priority, Some('A'));
         assert_eq!(list.task_by_id(id).unwrap().projects, vec!["work"]);
+    }
+
+    #[test]
+    fn date_parts_shows_due_only_on_incomplete_items() {
+        let incomplete_both = TodoItem::parse(1, "2026-12-20 Buy milk due:2026-12-31");
+        assert_eq!(
+            incomplete_both.date_parts(),
+            (
+                Some("2026-12-20".to_string()),
+                Some(("(due 2026-12-31)".to_string(), d(2026, 12, 31))),
+            )
+        );
+
+        let incomplete_due_only = TodoItem::parse(2, "Buy milk due:2026-12-31");
+        assert_eq!(
+            incomplete_due_only.date_parts(),
+            (
+                None,
+                Some(("due 2026-12-31".to_string(), d(2026, 12, 31))),
+            )
+        );
+
+        let completed_with_due =
+            TodoItem::parse(3, "x 2026-12-23 2026-12-20 Buy milk due:2026-12-31");
+        assert_eq!(
+            completed_with_due.date_parts(),
+            (Some("2026-12-23 (created 2026-12-20)".to_string()), None)
+        );
     }
 }
