@@ -1205,8 +1205,8 @@ impl TodoApp {
                                     .bg(theme.input_background())
                                     .border_color(theme.input),
                                 CheckboxState::Indeterminate => el
-                                    .bg(theme.primary.opacity(0.15))
-                                    .border_color(theme.primary)
+                                    .bg(theme.input_background())
+                                    .border_color(theme.input)
                                     .child(
                                         Icon::new(IconName::Play)
                                             .size_2p5()
