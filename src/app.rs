@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{
+    Checkbox as BaseCheckbox, CheckboxIndicator, CheckboxState, ElementExt as _, StyledExt as _,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::base::{ElementExt as _, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
     v_flex,
@@ -28,8 +29,8 @@ use crate::config::{AppConfig, ColorScheme, format_recent_files_display};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore, default_new_file_dir};
 use crate::todo::{
-    DatePart, DescriptionSegment, ReorderTarget, SortOrder, StatusFilter, TaskDraft, TodoCounts,
-    TodoItem, TodoList,
+    DatePart, DescriptionSegment, ReorderTarget, SortOrder, StatusFilter, TaskDraft, TaskStatus,
+    TodoCounts, TodoItem, TodoList,
 };
 
 #[derive(Debug, Clone)]
@@ -342,6 +343,12 @@ impl TodoApp {
 
     fn toggle_todo(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.todos.toggle_complete(id, today_local()) {
+            self.persist(cx);
+        }
+    }
+
+    fn set_task_status(&mut self, id: usize, status: Option<TaskStatus>, cx: &mut Context<Self>) {
+        if self.todos.set_status(id, status) {
             self.persist(cx);
         }
     }
@@ -1117,6 +1124,32 @@ impl TodoApp {
             theme.colors.list
         };
 
+        let is_in_progress = task.is_in_progress();
+        let is_completed = task.completed;
+        let check_state = if is_completed {
+            CheckboxState::Checked
+        } else if is_in_progress {
+            CheckboxState::Indeterminate
+        } else {
+            CheckboxState::Unchecked
+        };
+        let check_tooltip = if is_completed {
+            "Completed · Click to reopen"
+        } else if is_in_progress {
+            "In progress · Click to complete, right-click to change"
+        } else {
+            "Click to complete · Right-click to set in progress"
+        };
+        let check_a11y_label = if is_completed {
+            "Mark task incomplete"
+        } else if is_in_progress {
+            "Complete in-progress task"
+        } else {
+            "Mark task complete"
+        };
+        let app_for_check = app_entity.clone();
+        let app_for_ctx = app_entity.clone();
+
         h_flex()
             .id(("todo-row", task_id))
             .relative()
@@ -1142,11 +1175,54 @@ impl TodoApp {
                 })
             })
             .child(
-                Checkbox::new(("todo-check", task_id))
-                    .checked(task.completed)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_todo(task_id, cx);
-                    })),
+                BaseCheckbox::new(("todo-check", task_id))
+                    .state(check_state)
+                    .cursor_pointer()
+                    .rounded(theme.radius * 0.5)
+                    .accessibility_label(check_a11y_label)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
+                    .on_change(move |_next, _, _, cx| {
+                        app_for_check.update(cx, |this, cx| {
+                            this.toggle_todo(task_id, cx);
+                        });
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(check_tooltip).build(window, cx))
+                    .child(
+                        CheckboxIndicator::new()
+                            .state(check_state)
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(rems(1.))
+                            .flex_shrink_0()
+                            .border_1()
+                            .rounded(theme.radius.min(px(4.)))
+                            .map(|el| match check_state {
+                                CheckboxState::Unchecked => el
+                                    .bg(theme.input_background())
+                                    .border_color(theme.input),
+                                CheckboxState::Indeterminate => el
+                                    .bg(theme.primary.opacity(0.15))
+                                    .border_color(theme.primary)
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size_2p5()
+                                            .ml(px(1.))
+                                            .text_color(theme.primary),
+                                    ),
+                                CheckboxState::Checked => el
+                                    .bg(theme.primary)
+                                    .border_color(theme.primary)
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size_3()
+                                            .text_color(theme.primary_foreground),
+                                    ),
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1262,8 +1338,10 @@ impl TodoApp {
                                         )
                                     }
                                     DescriptionSegment::Tag(key, value) => {
-                                        if key == "due"
-                                            && NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok()
+                                        if (key == "due"
+                                            && NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok())
+                                            || (key == "status"
+                                                && TaskStatus::parse(&value).is_some())
                                         {
                                             None
                                         } else {
@@ -1388,6 +1466,59 @@ impl TodoApp {
                         .rounded_full()
                         .bg(theme.drag_border),
                 )
+            })
+            .context_menu({
+                let app_entity = app_for_ctx;
+                move |menu, _, _| {
+                    let app_for_status = app_entity.clone();
+                    let app_for_toggle = app_entity.clone();
+                    let menu = if is_in_progress {
+                        menu.item(
+                            PopupMenuItem::new("Clear In Progress")
+                                .icon(IconName::X)
+                                .on_click(move |_, _, cx| {
+                                    app_for_status.update(cx, |this, cx| {
+                                        this.set_task_status(task_id, None, cx);
+                                    });
+                                }),
+                        )
+                    } else {
+                        menu.item(
+                            PopupMenuItem::new("Set In Progress")
+                                .icon(IconName::Play)
+                                .on_click(move |_, _, cx| {
+                                    app_for_status.update(cx, |this, cx| {
+                                        this.set_task_status(
+                                            task_id,
+                                            Some(TaskStatus::InProgress),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    };
+                    if is_completed {
+                        menu.item(
+                            PopupMenuItem::new("Mark Incomplete")
+                                .icon(IconName::RotateCcw)
+                                .on_click(move |_, _, cx| {
+                                    app_for_toggle.update(cx, |this, cx| {
+                                        this.toggle_todo(task_id, cx);
+                                    });
+                                }),
+                        )
+                    } else {
+                        menu.item(
+                            PopupMenuItem::new("Mark Completed")
+                                .icon(IconName::Check)
+                                .on_click(move |_, _, cx| {
+                                    app_for_toggle.update(cx, |this, cx| {
+                                        this.toggle_todo(task_id, cx);
+                                    });
+                                }),
+                        )
+                    }
+                }
             })
     }
 }

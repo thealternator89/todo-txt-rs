@@ -100,6 +100,7 @@ fn filter_rank<'a, T>(
 fn tag_key_detail(key: &str) -> &'static str {
     match key {
         "due" => "Due date",
+        "status" => "Task status",
         "t" => "Threshold date",
         "rec" => "Recurrence",
         _ => "Tag",
@@ -112,7 +113,7 @@ pub fn compute_completion(
     cursor: usize,
     catalog: &AutocompleteCatalog,
     today: NaiveDate,
-    include_due_tag: bool,
+    include_structured_tags: bool,
 ) -> Option<ActiveCompletion> {
     let cursor = clamp_char_boundary(text, cursor);
     let (token_start, token_end) = token_bounds_at(text, cursor);
@@ -156,8 +157,9 @@ pub fn compute_completion(
         }
         keys.insert("t");
         keys.insert("rec");
-        if include_due_tag {
+        if include_structured_tags {
             keys.insert("due");
+            keys.insert("status");
         }
 
         for (key, _) in filter_rank(keys.into_iter().map(|k| (k, ())), query) {
@@ -204,6 +206,10 @@ pub fn compute_completion(
             push_unique("+1d".to_string(), Some("Daily"));
             push_unique("+1w".to_string(), Some("Weekly"));
             push_unique("+1m".to_string(), Some("Monthly"));
+        }
+
+        if key == "status" {
+            push_unique("in-progress".to_string(), Some("In progress"));
         }
 
         for (val, detail) in filter_rank(
@@ -553,16 +559,22 @@ Deploy +app-api +work @ops @alice due:2026-12-30 rec:+2w
         assert_eq!(ctx.items[0].label, "@alice");
         assert_eq!(ctx.items[0].kind, AutocompleteKind::Context);
 
-        // Modal excludes `due:` tag key when `include_due_tag == false`
+        // Modal excludes `due:` and `status:` tag keys when `include_structured_tags == false`
         let modal_keys = compute_completion("Task :", 6, &catalog, today, false).unwrap();
         let modal_labels: Vec<_> = modal_keys.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(modal_labels, vec!["rec:", "t:"]);
         assert!(modal_keys.items.iter().all(|i| i.keep_open));
 
-        // Quick-add includes `due:` when `include_due_tag == true`
+        // Quick-add includes `due:` and `status:` when `include_structured_tags == true`
         let quick_keys = compute_completion("Task :", 6, &catalog, today, true).unwrap();
         let quick_labels: Vec<_> = quick_keys.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(quick_labels, vec!["due:", "rec:", "t:"]);
+        assert_eq!(quick_labels, vec!["due:", "rec:", "status:", "t:"]);
+
+        // `status:` suggests `status:in-progress`
+        let status_vals = compute_completion("Task status:", 12, &catalog, today, true).unwrap();
+        assert_eq!(status_vals.items.len(), 1);
+        assert_eq!(status_vals.items[0].label, "status:in-progress");
+        assert_eq!(status_vals.items[0].detail.as_deref(), Some("In progress"));
     }
 
     #[test]

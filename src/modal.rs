@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::autocomplete::InlineAutocomplete;
 use crate::colors::{context_color, priority_color, project_color};
-use crate::todo::{AutocompleteCatalog, TaskDraft, extract_metadata};
+use crate::todo::{AutocompleteCatalog, TaskDraft, TaskStatus, extract_metadata};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskModalMode {
@@ -173,6 +173,16 @@ impl TaskModal {
 
     fn set_completed(&mut self, completed: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.draft.set_completed(completed, self.today);
+        let comp_date = self.draft.completion_date;
+        self.completed_picker.update(cx, |picker, cx| {
+            picker.set_date(Date::Single(comp_date), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn set_in_progress(&mut self, in_progress: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft
+            .set_status(in_progress.then_some(TaskStatus::InProgress));
         let comp_date = self.draft.completion_date;
         self.completed_picker.update(cx, |picker, cx| {
             picker.set_date(Date::Single(comp_date), window, cx);
@@ -472,12 +482,27 @@ impl Render for TaskModal {
                     .border_1()
                     .border_color(theme.border.opacity(0.6))
                     .child(
-                        Checkbox::new("modal-completed")
-                            .checked(self.draft.completed)
-                            .label("Mark as completed")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_completed(!this.draft.completed, window, cx);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                Checkbox::new("modal-in-progress")
+                                    .checked(self.draft.status == Some(TaskStatus::InProgress))
+                                    .label("In progress")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let next =
+                                            this.draft.status != Some(TaskStatus::InProgress);
+                                        this.set_in_progress(next, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("modal-completed")
+                                    .checked(self.draft.completed)
+                                    .label("Mark as completed")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_completed(!this.draft.completed, window, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         h_flex()

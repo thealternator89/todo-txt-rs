@@ -5,6 +5,26 @@ use serde::{Deserialize, Serialize};
 
 pub const DUE_SOON_DAYS: i64 = 7;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    InProgress,
+}
+
+impl TaskStatus {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "in-progress" => Some(Self::InProgress),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in-progress",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
     pub id: usize,
@@ -17,6 +37,7 @@ pub struct TodoItem {
     pub contexts: Vec<String>,
     pub tags: Vec<(String, String)>,
     pub due_date: Option<NaiveDate>,
+    pub status: Option<TaskStatus>,
     pub raw_line: String,
 }
 
@@ -163,6 +184,7 @@ pub(crate) struct ParsedMetadata {
     pub contexts: Vec<String>,
     pub tags: Vec<(String, String)>,
     pub due_date: Option<NaiveDate>,
+    pub status: Option<TaskStatus>,
 }
 
 pub(crate) fn extract_metadata(description: &str) -> ParsedMetadata {
@@ -172,6 +194,7 @@ pub(crate) fn extract_metadata(description: &str) -> ParsedMetadata {
     let mut seen_contexts = HashSet::new();
     let mut tags = Vec::new();
     let mut due_date = None;
+    let mut status = None;
 
     for token in description.split_whitespace() {
         if let Some(project) = token.strip_prefix('+') {
@@ -188,6 +211,10 @@ pub(crate) fn extract_metadata(description: &str) -> ParsedMetadata {
                 && let Some(date) = parse_date_token(value)
             {
                 due_date = Some(date);
+            } else if key == "status"
+                && let Some(parsed_status) = TaskStatus::parse(value)
+            {
+                status = Some(parsed_status);
             }
         }
     }
@@ -197,7 +224,39 @@ pub(crate) fn extract_metadata(description: &str) -> ParsedMetadata {
         contexts,
         tags,
         due_date,
+        status,
     }
+}
+
+fn strip_known_status_tokens(description: &str) -> String {
+    description
+        .split_whitespace()
+        .filter(|token| {
+            !matches!(
+                parse_kv_tag(token),
+                Some((key, value)) if key == "status" && TaskStatus::parse(value).is_some()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn restore_priority_from_description(description: &str) -> (Option<char>, String) {
+    let mut restored_prio: Option<char> = None;
+    let mut kept_tokens: Vec<&str> = Vec::new();
+    for token in description.split_whitespace() {
+        if restored_prio.is_none()
+            && let Some(val) = token.strip_prefix("pri:")
+            && val.len() == 1
+            && let Some(ch) = val.chars().next()
+            && ch.is_ascii_uppercase()
+        {
+            restored_prio = Some(ch);
+            continue;
+        }
+        kept_tokens.push(token);
+    }
+    (restored_prio, kept_tokens.join(" "))
 }
 
 impl TodoItem {
@@ -258,6 +317,7 @@ impl TodoItem {
             contexts: meta.contexts,
             tags: meta.tags,
             due_date: meta.due_date,
+            status: meta.status,
             raw_line,
         }
     }
@@ -299,7 +359,13 @@ impl TodoItem {
         self.contexts = meta.contexts;
         self.tags = meta.tags;
         self.due_date = meta.due_date;
+        self.status = meta.status;
         self.raw_line = self.format_line();
+    }
+
+    /// Returns `true` if this incomplete task has `status:in-progress`.
+    pub fn is_in_progress(&self) -> bool {
+        !self.completed && self.status == Some(TaskStatus::InProgress)
     }
 
     /// Splits `description` into plain text and inline `+project`, `@context`, `key:value` segments.
@@ -403,6 +469,7 @@ pub struct TaskDraft {
     pub completion_date: Option<NaiveDate>,
     pub creation_date: Option<NaiveDate>,
     pub due_date: Option<NaiveDate>,
+    pub status: Option<TaskStatus>,
     pub description: String,
 }
 
@@ -415,6 +482,7 @@ impl TaskDraft {
             completion_date: None,
             creation_date: Some(today),
             due_date: None,
+            status: None,
             description: String::new(),
         }
     }
@@ -428,6 +496,9 @@ impl TaskDraft {
         for token in item.description.split_whitespace() {
             if let Some((key, value)) = parse_kv_tag(token) {
                 if key == "due" && parse_date_token(value).is_some() {
+                    continue;
+                }
+                if key == "status" && TaskStatus::parse(value).is_some() {
                     continue;
                 }
                 if item.completed
@@ -452,6 +523,7 @@ impl TaskDraft {
             completion_date: item.completion_date,
             creation_date: item.creation_date,
             due_date: item.due_date,
+            status: if item.completed { None } else { item.status },
             description: kept_tokens.join(" "),
         }
     }
@@ -475,10 +547,11 @@ impl TaskDraft {
         Self::from_item(&item)
     }
 
-    /// Updates completion status and maintains `completion_date`.
+    /// Updates completion status and maintains `completion_date` and `status`.
     pub fn set_completed(&mut self, completed: bool, today: NaiveDate) {
         self.completed = completed;
         if completed {
+            self.status = None;
             if self.completion_date.is_none() {
                 self.completion_date = Some(today);
             }
@@ -487,13 +560,28 @@ impl TaskDraft {
         }
     }
 
-    /// Formats the description body including `due:YYYY-MM-DD` and `pri:X` when applicable.
+    /// Updates task status, reopening a completed task when setting a status.
+    pub fn set_status(&mut self, status: Option<TaskStatus>) {
+        self.status = status;
+        if status.is_some() && self.completed {
+            self.completed = false;
+            self.completion_date = None;
+        }
+    }
+
+    /// Formats the description body including `due:YYYY-MM-DD`, `status:...`, and `pri:X` when applicable.
     pub fn format_body(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
 
         for token in self.description.split_whitespace() {
             if let Some((key, value)) = parse_kv_tag(token) {
                 if self.due_date.is_some() && key == "due" && parse_date_token(value).is_some() {
+                    continue;
+                }
+                if (self.completed || self.status.is_some())
+                    && key == "status"
+                    && TaskStatus::parse(value).is_some()
+                {
                     continue;
                 }
                 if self.completed
@@ -510,6 +598,11 @@ impl TaskDraft {
 
         if let Some(due) = self.due_date {
             parts.push(format!("due:{}", due.format("%Y-%m-%d")));
+        }
+        if !self.completed
+            && let Some(status) = self.status
+        {
+            parts.push(format!("status:{}", status.as_str()));
         }
         if self.completed
             && let Some(prio) = self.priority
@@ -669,7 +762,8 @@ impl TodoList {
         true
     }
 
-    /// Toggles completion status, preserving/restoring priority via `pri:X` tag.
+    /// Toggles completion status, preserving/restoring priority via `pri:X` tag
+    /// and removing any known `status:` tag when completed.
     pub fn toggle_complete(&mut self, id: usize, today: NaiveDate) -> bool {
         let Some(item) = self.task_by_id_mut(id) else {
             return false;
@@ -678,6 +772,7 @@ impl TodoList {
         if !item.completed {
             item.completed = true;
             item.completion_date = Some(today);
+            item.description = strip_known_status_tokens(&item.description);
             if let Some(prio) = item.priority.take() {
                 let has_pri_tag = item.tags.iter().any(|(k, _)| k == "pri");
                 if !has_pri_tag {
@@ -691,23 +786,51 @@ impl TodoList {
             item.completed = false;
             item.completion_date = None;
 
-            let mut restored_prio: Option<char> = None;
-            let mut kept_tokens: Vec<&str> = Vec::new();
-            for token in item.description.split_whitespace() {
-                if restored_prio.is_none()
-                    && let Some(val) = token.strip_prefix("pri:")
-                    && val.len() == 1
-                    && let Some(ch) = val.chars().next()
-                    && ch.is_ascii_uppercase()
-                {
-                    restored_prio = Some(ch);
-                    continue;
-                }
-                kept_tokens.push(token);
-            }
+            let (restored_prio, kept_desc) = restore_priority_from_description(&item.description);
             if let Some(prio) = restored_prio {
                 item.priority = Some(prio);
-                item.description = kept_tokens.join(" ");
+                item.description = kept_desc;
+            }
+        }
+
+        item.refresh_metadata_and_raw();
+        true
+    }
+
+    /// Sets or clears a known `status:` tag on a task. Setting a status on a completed
+    /// task reopens it and restores any `pri:X` tag.
+    pub fn set_status(&mut self, id: usize, status: Option<TaskStatus>) -> bool {
+        let Some(item) = self.task_by_id_mut(id) else {
+            return false;
+        };
+
+        match status {
+            Some(new_status) => {
+                if !item.completed && item.status == Some(new_status) {
+                    return false;
+                }
+                if item.completed {
+                    item.completed = false;
+                    item.completion_date = None;
+                    let (restored_prio, kept_desc) =
+                        restore_priority_from_description(&item.description);
+                    if let Some(prio) = restored_prio {
+                        item.priority = Some(prio);
+                        item.description = kept_desc;
+                    }
+                }
+                let mut desc = strip_known_status_tokens(&item.description);
+                if !desc.is_empty() {
+                    desc.push(' ');
+                }
+                desc.push_str(&format!("status:{}", new_status.as_str()));
+                item.description = desc;
+            }
+            None => {
+                if item.status.is_none() {
+                    return false;
+                }
+                item.description = strip_known_status_tokens(&item.description);
             }
         }
 
@@ -858,7 +981,7 @@ impl TodoList {
                 if key == "pri" {
                     continue;
                 }
-                if key != "due" {
+                if key != "due" && key != "status" {
                     tag_keys.insert(key.clone());
                 }
                 tag_values
@@ -1451,6 +1574,135 @@ Hidden 1 +other
 Task B +app
 Hidden 2 +other
 "
+        );
+    }
+
+    #[test]
+    fn parses_status_in_progress_and_preserves_unknown_status_values() {
+        let in_prog = TodoItem::parse(0, "(A) Build feature +app status:in-progress");
+        assert_eq!(in_prog.status, Some(TaskStatus::InProgress));
+        assert!(in_prog.is_in_progress());
+        assert_eq!(
+            in_prog.tags,
+            vec![("status".to_string(), "in-progress".to_string())]
+        );
+
+        let unknown = TodoItem::parse(1, "Wait for review status:waiting");
+        assert_eq!(unknown.status, None);
+        assert!(!unknown.is_in_progress());
+        assert_eq!(
+            unknown.tags,
+            vec![("status".to_string(), "waiting".to_string())]
+        );
+        assert_eq!(unknown.raw_line, "Wait for review status:waiting");
+    }
+
+    #[test]
+    fn toggle_complete_strips_status_in_progress_and_does_not_restore_it() {
+        let mut list =
+            TodoList::parse("(A) 2026-12-10 Ship feature status:in-progress +app\n");
+        let id = list.tasks().next().unwrap().id;
+
+        assert!(list.toggle_complete(id, d(2026, 12, 23)));
+        let done = list.task_by_id(id).unwrap();
+        assert!(done.completed);
+        assert_eq!(done.status, None);
+        assert!(!done.is_in_progress());
+        assert_eq!(
+            done.raw_line,
+            "x 2026-12-23 2026-12-10 Ship feature +app pri:A"
+        );
+
+        // Unchecking restores priority but does not restore status:in-progress
+        assert!(list.toggle_complete(id, d(2026, 12, 23)));
+        let reopened = list.task_by_id(id).unwrap();
+        assert!(!reopened.completed);
+        assert_eq!(reopened.status, None);
+        assert_eq!(reopened.raw_line, "(A) 2026-12-10 Ship feature +app");
+
+        // Unknown status values are preserved when completing
+        let mut unknown_list = TodoList::parse("Wait status:waiting\n");
+        let uid = unknown_list.tasks().next().unwrap().id;
+        assert!(unknown_list.toggle_complete(uid, d(2026, 12, 23)));
+        assert_eq!(
+            unknown_list.task_by_id(uid).unwrap().raw_line,
+            "x 2026-12-23 Wait status:waiting"
+        );
+    }
+
+    #[test]
+    fn set_status_updates_clears_and_reopens_completed_tasks() {
+        let mut list = TodoList::parse("(B) 2026-12-10 Write docs +docs\n");
+        let id = list.tasks().next().unwrap().id;
+
+        assert!(list.set_status(id, Some(TaskStatus::InProgress)));
+        let in_prog = list.task_by_id(id).unwrap();
+        assert!(in_prog.is_in_progress());
+        assert_eq!(
+            in_prog.raw_line,
+            "(B) 2026-12-10 Write docs +docs status:in-progress"
+        );
+
+        // Setting the same status is a no-op
+        assert!(!list.set_status(id, Some(TaskStatus::InProgress)));
+
+        // Clearing status
+        assert!(list.set_status(id, None));
+        let cleared = list.task_by_id(id).unwrap();
+        assert_eq!(cleared.status, None);
+        assert_eq!(cleared.raw_line, "(B) 2026-12-10 Write docs +docs");
+        assert!(!list.set_status(id, None));
+
+        // Completing then setting in-progress reopens and restores priority
+        assert!(list.toggle_complete(id, d(2026, 12, 23)));
+        assert!(list.set_status(id, Some(TaskStatus::InProgress)));
+        let reopened = list.task_by_id(id).unwrap();
+        assert!(!reopened.completed);
+        assert_eq!(reopened.priority, Some('B'));
+        assert_eq!(reopened.completion_date, None);
+        assert!(reopened.is_in_progress());
+        assert_eq!(
+            reopened.raw_line,
+            "(B) 2026-12-10 Write docs +docs status:in-progress"
+        );
+    }
+
+    #[test]
+    fn task_draft_round_trip_and_catalog_handle_status() {
+        let item = TodoItem::parse(
+            0,
+            "(A) 2026-12-20 Implement feature +app status:in-progress due:2026-12-31",
+        );
+        let mut draft = TaskDraft::from_item(&item);
+        assert_eq!(draft.status, Some(TaskStatus::InProgress));
+        assert_eq!(draft.description, "Implement feature +app");
+        assert_eq!(
+            draft.format_line(),
+            "(A) 2026-12-20 Implement feature +app due:2026-12-31 status:in-progress"
+        );
+
+        // Completing a draft clears status
+        draft.set_completed(true, d(2026, 12, 23));
+        assert_eq!(draft.status, None);
+        assert!(draft.completed);
+        assert_eq!(
+            draft.format_line(),
+            "x 2026-12-23 2026-12-20 Implement feature +app due:2026-12-31 pri:A"
+        );
+
+        // Setting status on a completed draft reopens it
+        draft.set_status(Some(TaskStatus::InProgress));
+        assert!(!draft.completed);
+        assert_eq!(draft.completion_date, None);
+        assert_eq!(draft.status, Some(TaskStatus::InProgress));
+
+        let mut list = TodoList::default();
+        list.add_task_from_draft(&draft);
+        let catalog = list.autocomplete_catalog();
+        assert!(!catalog.tag_keys.contains(&"status".to_string()));
+        assert_eq!(
+            catalog.tag_values.get("status").unwrap(),
+            &vec!["in-progress".to_string()]
         );
     }
 }
