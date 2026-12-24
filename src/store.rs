@@ -16,14 +16,27 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 3. `~/todo.txt` (`%USERPROFILE%\todo.txt` on Windows), falling back to
 ///    `./todo.txt` in the current working directory if the home directory is unavailable.
 pub fn resolve_initial_path() -> PathBuf {
-    let explicit = std::env::args_os()
-        .nth(1)
-        .filter(|arg| !arg.is_empty())
+    let explicit = first_cli_path_arg(std::env::args_os(), cfg!(target_os = "macos"))
         .or_else(|| std::env::var_os("TODO_FILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     resolve_path(explicit, std::env::home_dir(), cwd)
+}
+
+fn first_cli_path_arg<I>(args: I, ignore_macos_psn: bool) -> Option<OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    args.into_iter().skip(1).find(|arg| {
+        if arg.is_empty() {
+            return false;
+        }
+        if ignore_macos_psn && arg.to_string_lossy().starts_with("-psn_") {
+            return false;
+        }
+        true
+    })
 }
 
 fn resolve_path(explicit: Option<PathBuf>, home: Option<PathBuf>, cwd: PathBuf) -> PathBuf {
@@ -289,6 +302,29 @@ mod tests {
         assert_eq!(
             resolve_path(Some(abs_override.clone()), Some(home), cwd),
             abs_override
+        );
+    }
+
+    #[test]
+    fn first_cli_path_arg_skips_macos_launchservices_psn() {
+        let args = vec![
+            OsString::from("todo-txt-rs"),
+            OsString::from("-psn_0_123456"),
+        ];
+        assert_eq!(first_cli_path_arg(args.clone(), true), None);
+        assert_eq!(
+            first_cli_path_arg(args, false),
+            Some(OsString::from("-psn_0_123456"))
+        );
+
+        let args_with_file = vec![
+            OsString::from("todo-txt-rs"),
+            OsString::from("-psn_0_123456"),
+            OsString::from("/tmp/work.txt"),
+        ];
+        assert_eq!(
+            first_cli_path_arg(args_with_file, true),
+            Some(OsString::from("/tmp/work.txt"))
         );
     }
 
