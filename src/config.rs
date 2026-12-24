@@ -37,12 +37,50 @@ impl ColorScheme {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Trims whitespace and strips an optional leading `v` from a skipped version string.
+pub fn normalize_skipped_version(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed).trim();
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default = "default_true")]
+    pub auto_download: bool,
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: true,
+            skipped_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub color_scheme: ColorScheme,
     pub sort_order: SortOrder,
     pub recent_files: Vec<PathBuf>,
+    pub updates: UpdateConfig,
 }
 
 /// Formats a recent file path as `(file_name, parent_dir_display)`, replacing `home` with `~`.
@@ -109,7 +147,13 @@ impl AppConfig {
         let Ok(content) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(&content).unwrap_or_default();
+        cfg.updates.skipped_version = normalize_skipped_version(cfg.updates.skipped_version);
+        cfg
+    }
+
+    pub fn set_skipped_update_version(&mut self, version: Option<String>) {
+        self.updates.skipped_version = normalize_skipped_version(version);
     }
 
     /// Atomically writes config as pretty-printed JSON to `path`.
@@ -204,6 +248,7 @@ mod tests {
                 color_scheme: ColorScheme::Light,
                 sort_order: SortOrder::Priority,
                 recent_files: Vec::new(),
+                updates: UpdateConfig::default(),
             }
         );
     }
@@ -217,11 +262,19 @@ mod tests {
             color_scheme: ColorScheme::Dark,
             sort_order: SortOrder::DueDate,
             recent_files: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
+            updates: UpdateConfig {
+                auto_check: false,
+                auto_download: false,
+                skipped_version: Some("2026.12.24".to_string()),
+            },
         };
         dark.save_to(&path).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"color_scheme\": \"dark\""));
         assert!(raw.contains("\"sort_order\": \"due_date\""));
+        assert!(raw.contains("\"auto_check\": false"));
+        assert!(raw.contains("\"auto_download\": false"));
+        assert!(raw.contains("\"skipped_version\": \"2026.12.24\""));
         assert_eq!(AppConfig::load_from(&path), dark);
 
         let light = AppConfig {
@@ -252,8 +305,47 @@ mod tests {
                 color_scheme: ColorScheme::Dark,
                 sort_order: SortOrder::Priority,
                 recent_files: Vec::new(),
+                updates: UpdateConfig::default(),
             }
         );
+
+        fs::write(&path, r#"{"updates": {}}"#).unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert!(loaded.updates.auto_check);
+        assert!(loaded.updates.auto_download);
+        assert_eq!(loaded.updates.skipped_version, None);
+
+        fs::write(
+            &path,
+            r#"{"updates": {"auto_check": false, "skipped_version": "  v2027.1.5  "}}"#,
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert!(!loaded.updates.auto_check);
+        assert!(loaded.updates.auto_download);
+        assert_eq!(loaded.updates.skipped_version.as_deref(), Some("2027.1.5"));
+    }
+
+    #[test]
+    fn normalize_skipped_version_trims_and_strips_leading_v() {
+        assert_eq!(normalize_skipped_version(None), None);
+        assert_eq!(normalize_skipped_version(Some("".to_string())), None);
+        assert_eq!(normalize_skipped_version(Some("   ".to_string())), None);
+        assert_eq!(normalize_skipped_version(Some(" v ".to_string())), None);
+        assert_eq!(
+            normalize_skipped_version(Some("  v2027.1.5  ".to_string())),
+            Some("2027.1.5".to_string())
+        );
+        assert_eq!(
+            normalize_skipped_version(Some("2027.1.5".to_string())),
+            Some("2027.1.5".to_string())
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.set_skipped_update_version(Some(" v2026.12.24 ".to_string()));
+        assert_eq!(cfg.updates.skipped_version.as_deref(), Some("2026.12.24"));
+        cfg.set_skipped_update_version(Some("   ".to_string()));
+        assert_eq!(cfg.updates.skipped_version, None);
     }
 
     #[test]

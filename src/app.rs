@@ -13,6 +13,7 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -25,13 +26,15 @@ use gpui_kit::*;
 use crate::autocomplete::InlineAutocomplete;
 use crate::branding;
 use crate::colors::{context_color, priority_color, project_color};
-use crate::config::{AppConfig, ColorScheme, format_recent_files_display};
+use crate::config::{AppConfig, ColorScheme, UpdateConfig, format_recent_files_display};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
 use crate::store::{FileWatcher, TodoStore, default_new_file_dir};
 use crate::todo::{
     DatePart, DescriptionSegment, ReorderTarget, SortOrder, StatusFilter, TaskDraft, TaskStatus,
     TodoCounts, TodoItem, TodoList,
 };
+use crate::update_modal::{UpdateController, open_update_modal};
+use crate::updater::{APP_VERSION, UpdateStatus};
 
 #[derive(Debug, Clone)]
 enum SyncStatus {
@@ -233,6 +236,11 @@ impl TodoApp {
             },
         );
 
+        let mut subscriptions = vec![sub_add, sub_search];
+        if let Some(update_state) = UpdateController::state(cx) {
+            subscriptions.push(cx.observe(&update_state, |_, _, cx| cx.notify()));
+        }
+
         let sort_order = config.sort_order;
         let mut app = Self {
             config,
@@ -254,7 +262,7 @@ impl TodoApp {
             _watcher: None,
             _watch_task: None,
             _modal_subscription: None,
-            _subscriptions: vec![sub_add, sub_search],
+            _subscriptions: subscriptions,
         };
 
         app.start_watching(cx);
@@ -557,6 +565,42 @@ impl TodoApp {
         }
     }
 
+    pub(crate) fn update_config(&self) -> UpdateConfig {
+        self.config.updates.clone()
+    }
+
+    pub(crate) fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.updates.auto_check = enabled;
+        self.save_config();
+        UpdateController::sync_config(self.config.updates.clone(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_download_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.updates.auto_download = enabled;
+        self.save_config();
+        UpdateController::sync_config(self.config.updates.clone(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        self.config.set_skipped_update_version(Some(version));
+        self.save_config();
+        if let Some(normalized) = self.config.updates.skipped_version.clone() {
+            UpdateController::skip_version(normalized, cx);
+        } else {
+            UpdateController::clear_skipped_version(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_skipped_update_version(&mut self, cx: &mut Context<Self>) {
+        self.config.set_skipped_update_version(None);
+        self.save_config();
+        UpdateController::clear_skipped_version(cx);
+        cx.notify();
+    }
+
     fn record_recent_file(&mut self, path: PathBuf) {
         if self.config.record_recent_file(path) {
             self.save_config();
@@ -644,8 +688,35 @@ impl TodoApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_dark = cx.theme().is_dark();
+        let theme = cx.theme();
+        let is_dark = theme.is_dark();
         let app_entity = cx.entity();
+        let update_status = UpdateController::snapshot(cx).status;
+        let update_icon = match update_status {
+            UpdateStatus::Available { .. }
+            | UpdateStatus::ReadyToInstall { .. }
+            | UpdateStatus::Downloading { .. } => IconName::Download,
+            _ => IconName::RefreshCw,
+        };
+        let update_highlight = matches!(
+            update_status,
+            UpdateStatus::Available { .. } | UpdateStatus::ReadyToInstall { .. }
+        );
+        let update_tooltip = match &update_status {
+            UpdateStatus::ReadyToInstall { info, .. } => {
+                format!("Update v{} ready to install", info.version)
+            }
+            UpdateStatus::Available { info, .. } => format!("Update v{} available", info.version),
+            UpdateStatus::Downloading { .. } => "Downloading update...".to_string(),
+            UpdateStatus::Checking => "Checking for updates...".to_string(),
+            _ => format!("Updates (v{APP_VERSION})"),
+        };
+        let update_should_check = matches!(
+            update_status,
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. }
+        );
+        let app_for_updates = app_entity.clone();
+        let primary_color = theme.primary;
 
         TitleBar::new()
             .child(
@@ -787,6 +858,20 @@ impl TodoApp {
                                             )
                                         },
                                     ),
+                            )
+                            .child(
+                                Button::new("updates-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(update_icon)
+                                    .when(update_highlight, |btn| btn.text_color(primary_color))
+                                    .tooltip(update_tooltip)
+                                    .on_click(move |_, window, cx| {
+                                        if update_should_check {
+                                            UpdateController::trigger_check(true, cx);
+                                        }
+                                        open_update_modal(app_for_updates.clone(), window, cx);
+                                    }),
                             )
                             .child(
                                 Button::new("theme-toggle-btn")
@@ -1521,6 +1606,132 @@ impl TodoApp {
                 }
             })
     }
+
+    fn render_update_strip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let secondary_hover = theme.secondary_hover;
+        let muted_foreground = theme.muted_foreground;
+        let primary = theme.primary;
+        let status = UpdateController::snapshot(cx).status;
+        let app_entity = cx.entity();
+
+        match status {
+            UpdateStatus::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let label = match total_bytes {
+                    Some(total) if total > 0 => {
+                        let pct = ((downloaded_bytes as f64 / total as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u64;
+                        format!("Downloading update {pct}%...")
+                    }
+                    _ => "Downloading update...".to_string(),
+                };
+                Some(
+                    h_flex()
+                        .id("update-downloading-strip")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .bg(secondary)
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(secondary_hover))
+                        .on_click(move |_, window, cx| {
+                            open_update_modal(app_entity.clone(), window, cx);
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(Spinner::new().xsmall())
+                                .child(label),
+                        )
+                        .child(div().text_xs().child("Details"))
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::ReadyToInstall { info, .. } => Some(
+                h_flex()
+                    .id("update-ready-strip")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .bg(primary.opacity(0.12))
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(primary.opacity(0.18)))
+                    .on_click(move |_, window, cx| {
+                        open_update_modal(app_entity.clone(), window, cx);
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Download)
+                                    .xsmall()
+                                    .text_color(primary),
+                            )
+                            .child(format!("Update v{} ready to install", info.version)),
+                    )
+                    .child(div().text_xs().child("Install"))
+                    .into_any_element(),
+            ),
+            UpdateStatus::Available { info, .. } => Some(
+                h_flex()
+                    .id("update-available-strip")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .bg(primary.opacity(0.12))
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(primary.opacity(0.18)))
+                    .on_click(move |_, window, cx| {
+                        open_update_modal(app_entity.clone(), window, cx);
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Download)
+                                    .xsmall()
+                                    .text_color(primary),
+                            )
+                            .child(format!("Update v{} available", info.version)),
+                    )
+                    .child(div().text_xs().child("View"))
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
 }
 
 impl Render for TodoApp {
@@ -1875,6 +2086,8 @@ impl Render for TodoApp {
                             ),
                     ),
             )
+            // Update Status Strip
+            .when_some(self.render_update_strip(cx), |el, strip| el.child(strip))
             // Footer Status Bar
             .child(
                 h_flex()

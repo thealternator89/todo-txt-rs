@@ -137,6 +137,7 @@ jobs:
         shell: pwsh
         env:
           IS_VERSION_TAG: ${{ needs.version.outputs.is_version_tag }}
+          TODO_TXT_APP_VERSION: ${{ needs.version.outputs.version }}
         run: |
           if ($env:IS_VERSION_TAG -eq 'true') {
             Write-Host "Version tag detected: enabling fat LTO and single codegen unit"
@@ -207,6 +208,7 @@ jobs:
       - name: Build release executable
         env:
           IS_VERSION_TAG: ${{ needs.version.outputs.is_version_tag }}
+          TODO_TXT_APP_VERSION: ${{ needs.version.outputs.version }}
         run: |
           if [ "$IS_VERSION_TAG" = "true" ]; then
             echo "Version tag detected: enabling fat LTO and single codegen unit"
@@ -251,6 +253,82 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate update manifest
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+          IS_VERSION_TAG: ${{ needs.version.outputs.is_version_tag }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re, sys
+
+          dist_dir = "dist"
+          app_version = os.environ["APP_VERSION"]
+          is_version_tag = os.environ.get("IS_VERSION_TAG") == "true"
+          tag = os.environ["GITHUB_REF_NAME"] if is_version_tag else app_version
+          repo_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          expected_assets = [
+              ("windows-x86_64", "Todo-Txt-Setup.exe"),
+              ("macos-aarch64", "Todo-Txt-macos-arm64.dmg"),
+          ]
+
+          platforms = {}
+          for platform_key, asset_name in expected_assets:
+              asset_path = os.path.join(dist_dir, asset_name)
+              sha_path = f"{asset_path}.sha256"
+              if not os.path.isfile(asset_path):
+                  sys.exit(f"Missing release asset: {asset_path}")
+              if not os.path.isfile(sha_path):
+                  sys.exit(f"Missing checksum file: {sha_path}")
+
+              with open(sha_path, encoding="utf-8") as f:
+                  sha_text = f.read().strip()
+              tokens = sha_text.split()
+              if not tokens:
+                  sys.exit(f"Empty checksum file: {sha_path}")
+              sha256 = tokens[0].lower()
+              if not hex64.match(sha256):
+                  sys.exit(f"Invalid SHA-256 in {sha_path}: '{tokens[0]}'")
+
+              h = hashlib.sha256()
+              with open(asset_path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual = h.hexdigest().lower()
+              if actual != sha256:
+                  sys.exit(
+                      f"Checksum mismatch for {asset_name}: file has {actual}, {sha_path} has {sha256}"
+                  )
+
+              platforms[platform_key] = {
+                  "asset": asset_name,
+                  "url": f"{repo_url}/releases/download/{tag}/{asset_name}",
+                  "sha256": sha256,
+                  "size": os.path.getsize(asset_path),
+              }
+
+          manifest = {
+              "schemaVersion": 1,
+              "version": app_version,
+              "tag": tag,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime(
+                  "%Y-%m-%dT%H:%M:%SZ"
+              ),
+              "releaseUrl": f"{repo_url}/releases/tag/{tag}",
+              "platforms": platforms,
+          }
+
+          manifest_path = os.path.join(dist_dir, "update-manifest.json")
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          print(f"Generated {manifest_path} for version {app_version} (tag {tag})")
+          for key, info in platforms.items():
+              print(f"  {key}: {info['asset']} (sha256={info['sha256']}, size={info['size']})")
+          PY
 
       - name: List release artifacts
         run: ls -la dist

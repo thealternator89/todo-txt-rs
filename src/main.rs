@@ -8,6 +8,8 @@ mod config;
 mod modal;
 mod store;
 mod todo;
+mod update_modal;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -79,6 +81,9 @@ fn main() {
         branding::install_platform_app_icon();
         #[cfg(target_os = "macos")]
         configure_macos_menu(cx);
+
+        let initial_config = config::AppConfig::load();
+        update_modal::UpdateController::init(initial_config.updates.clone(), cx);
 
         open_default_window(initial_path, cx).expect("failed to open todo.txt window");
     });
