@@ -34,6 +34,33 @@ fn resolve_path(explicit: Option<PathBuf>, home: Option<PathBuf>, cwd: PathBuf) 
     }
 }
 
+/// Returns the default starting directory for a "New" file picker:
+/// `current_file`'s parent directory if it exists, else the user's home directory
+/// if it exists, else the current working directory.
+pub fn default_new_file_dir(current_file: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    default_new_file_dir_from(current_file, std::env::home_dir(), cwd)
+}
+
+fn default_new_file_dir_from(
+    current_file: &Path,
+    home: Option<PathBuf>,
+    cwd: PathBuf,
+) -> PathBuf {
+    if let Some(parent) = current_file.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        return parent.to_path_buf();
+    }
+    if let Some(home) = home
+        && home.is_dir()
+    {
+        return home;
+    }
+    cwd
+}
+
 pub struct TodoStore {
     path: PathBuf,
     last_synced_content: String,
@@ -262,6 +289,35 @@ mod tests {
         assert_eq!(
             resolve_path(Some(abs_override.clone()), Some(home), cwd),
             abs_override
+        );
+    }
+
+    #[test]
+    fn default_new_file_dir_prefers_existing_parent_then_home_then_cwd() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("lists");
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("cwd");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let current = parent.join("todo.txt");
+        assert_eq!(
+            default_new_file_dir_from(&current, Some(home.clone()), cwd.clone()),
+            parent
+        );
+
+        let missing_parent = dir.path().join("missing").join("todo.txt");
+        assert_eq!(
+            default_new_file_dir_from(&missing_parent, Some(home), cwd.clone()),
+            dir.path().join("home")
+        );
+
+        let missing_home = dir.path().join("missing_home");
+        assert_eq!(
+            default_new_file_dir_from(&missing_parent, Some(missing_home), cwd.clone()),
+            cwd
         );
     }
 

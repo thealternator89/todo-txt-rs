@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,9 +24,9 @@ use gpui_kit::*;
 use crate::autocomplete::InlineAutocomplete;
 use crate::branding;
 use crate::colors::{context_color, priority_color, project_color};
-use crate::config::{AppConfig, ColorScheme};
+use crate::config::{AppConfig, ColorScheme, format_recent_files_display};
 use crate::modal::{TaskModal, TaskModalMode, TaskModalSubmit};
-use crate::store::{FileWatcher, TodoStore};
+use crate::store::{FileWatcher, TodoStore, default_new_file_dir};
 use crate::todo::{
     DatePart, DescriptionSegment, ReorderTarget, SortOrder, StatusFilter, TaskDraft, TodoCounts,
     TodoItem, TodoList,
@@ -180,9 +181,17 @@ impl TodoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut config = config;
         let mut store = TodoStore::new(initial_path);
         let (todos, sync_status) = match store.load() {
-            Ok(list) => (list, SyncStatus::Watching),
+            Ok(list) => {
+                if config.record_recent_file(store.path().to_path_buf())
+                    && let Err(err) = config.save()
+                {
+                    eprintln!("failed to save config: {err}");
+                }
+                (list, SyncStatus::Watching)
+            }
             Err(err) => (TodoList::default(), SyncStatus::Error(err.to_string())),
         };
 
@@ -223,6 +232,7 @@ impl TodoApp {
             },
         );
 
+        let sort_order = config.sort_order;
         let mut app = Self {
             config,
             store,
@@ -235,7 +245,7 @@ impl TodoApp {
             selected_project: None,
             selected_context: None,
             selected_priority: None,
-            sort_order: SortOrder::Priority,
+            sort_order,
             row_bounds: Rc::new(RefCell::new(Vec::new())),
             dragging_task_id: None,
             drag_drop_gap: None,
@@ -534,6 +544,27 @@ impl TodoApp {
         cx.notify();
     }
 
+    fn save_config(&self) {
+        if let Err(err) = self.config.save() {
+            eprintln!("failed to save config: {err}");
+        }
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        if self.config.record_recent_file(path) {
+            self.save_config();
+        }
+    }
+
+    fn reset_file_view_state(&mut self) {
+        self.add_autocomplete.clear();
+        self.clear_drag_state();
+        self.status_filter = StatusFilter::All;
+        self.selected_project = None;
+        self.selected_context = None;
+        self.selected_priority = None;
+    }
+
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -554,19 +585,47 @@ impl TodoApp {
         .detach();
     }
 
+    fn new_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let directory = default_new_file_dir(self.store.path());
+        let rx = cx.prompt_for_new_path(&directory, Some("todo.txt"));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.create_new_file(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn create_new_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut new_store = TodoStore::new(path.clone());
+        match new_store.save(&TodoList::default()) {
+            Ok(()) => {
+                self.store = new_store;
+                self.todos = TodoList::default();
+                self.reset_file_view_state();
+                self.sync_status = SyncStatus::Saved(now_hms());
+                self.record_recent_file(path);
+                self.start_watching(cx);
+            }
+            Err(err) => {
+                self.sync_status = SyncStatus::Error(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn switch_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.store = TodoStore::new(path);
-        self.add_autocomplete.clear();
-        self.clear_drag_state();
-        self.status_filter = StatusFilter::All;
-        self.selected_project = None;
-        self.selected_context = None;
-        self.selected_priority = None;
+        self.store = TodoStore::new(path.clone());
+        self.reset_file_view_state();
 
         match self.store.load() {
             Ok(list) => {
                 self.todos = list;
                 self.sync_status = SyncStatus::Watching;
+                self.record_recent_file(path);
             }
             Err(err) => {
                 self.todos = TodoList::default();
@@ -579,6 +638,7 @@ impl TodoApp {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().is_dark();
+        let app_entity = cx.entity();
 
         TitleBar::new()
             .child(
@@ -613,9 +673,113 @@ impl TodoApp {
                                     .xsmall()
                                     .icon(IconName::FolderOpen)
                                     .label("Open")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_file_dialog(cx);
-                                    })),
+                                    .dropdown_caret(true)
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |mut menu, _, cx| {
+                                            let (recent_files, current_path) = {
+                                                let app = app_entity.read(cx);
+                                                let current = std::path::absolute(
+                                                    app.store.path(),
+                                                )
+                                                .unwrap_or_else(|_| {
+                                                    app.store.path().to_path_buf()
+                                                });
+                                                (app.config.recent_files.clone(), current)
+                                            };
+
+                                            menu = menu.min_w(px(220.)).max_w(px(360.));
+
+                                            if !recent_files.is_empty() {
+                                                menu = menu.label("Recent Files");
+                                                let home = std::env::home_dir();
+                                                let display_entries = format_recent_files_display(
+                                                    &recent_files,
+                                                    home.as_deref(),
+                                                );
+                                                for (path, (file_name, parent_dir)) in
+                                                    recent_files.into_iter().zip(display_entries)
+                                                {
+                                                    let is_current = path == current_path;
+                                                    let file_name: SharedString = file_name.into();
+                                                    let parent_dir: Option<SharedString> =
+                                                        parent_dir.map(Into::into);
+                                                    let target = path.clone();
+                                                    let app_for_click = app_entity.clone();
+
+                                                    menu = menu.item(
+                                                        PopupMenuItem::element(move |_, _| {
+                                                            v_flex()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .overflow_hidden()
+                                                                .max_w(px(300.))
+                                                                .when(parent_dir.is_some(), |el| {
+                                                                    el.py_0p5()
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .truncate()
+                                                                        .child(file_name.clone()),
+                                                                )
+                                                                .when_some(
+                                                                    parent_dir.clone(),
+                                                                    |col, dir| {
+                                                                        col.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .opacity(0.65)
+                                                                                .truncate()
+                                                                                .child(dir),
+                                                                        )
+                                                                    },
+                                                                )
+                                                        })
+                                                        .checked(is_current)
+                                                        .on_click(move |_, _, cx| {
+                                                            app_for_click.update(cx, |this, cx| {
+                                                                let current = std::path::absolute(
+                                                                    this.store.path(),
+                                                                )
+                                                                .unwrap_or_else(|_| {
+                                                                    this.store.path().to_path_buf()
+                                                                });
+                                                                if current != target {
+                                                                    this.switch_file(
+                                                                        target.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                menu = menu.separator();
+                                            }
+
+                                            let app_for_new = app_entity.clone();
+                                            let app_for_other = app_entity.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("New")
+                                                    .icon(IconName::FilePlus)
+                                                    .on_click(move |_, _, cx| {
+                                                        app_for_new.update(cx, |this, cx| {
+                                                            this.new_file_dialog(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Other")
+                                                    .icon(IconName::FolderOpen)
+                                                    .on_click(move |_, _, cx| {
+                                                        app_for_other.update(cx, |this, cx| {
+                                                            this.open_file_dialog(cx);
+                                                        });
+                                                    }),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 Button::new("theme-toggle-btn")
@@ -640,9 +804,7 @@ impl TodoApp {
                                         Theme::change(next, Some(window), cx);
                                         this.config.color_scheme =
                                             ColorScheme::from_theme_mode(next);
-                                        if let Err(err) = this.config.save() {
-                                            eprintln!("failed to save config: {err}");
-                                        }
+                                        this.save_config();
                                     })),
                             ),
                     ),
@@ -1423,6 +1585,8 @@ impl Render for TodoApp {
                                             .label(format!("Sort: {}", self.sort_order.label()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.sort_order = this.sort_order.next();
+                                                this.config.sort_order = this.sort_order;
+                                                this.save_config();
                                                 this.clear_drag_state();
                                                 cx.notify();
                                             })),
