@@ -7,7 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -152,10 +152,6 @@ impl TaskModal {
 
     pub fn description_focus_handle(&self, cx: &App) -> FocusHandle {
         self.description_input.read(cx).focus_handle(cx)
-    }
-
-    pub fn is_autocomplete_open(&self) -> bool {
-        self.autocomplete.is_open()
     }
 
     fn set_due_date(
@@ -313,6 +309,24 @@ impl Render for TaskModal {
                                     });
                                 }
                             })
+                            .capture_action(cx.listener(
+                                |this, _: &IndentInline, window, cx| {
+                                    if this.autocomplete.is_open()
+                                        && this.accept_completion(None, window, cx)
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                if this.autocomplete.is_open() {
+                                    this.autocomplete.dismiss();
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
                             .capture_key_down(cx.listener(
                                 |this, event: &KeyDownEvent, window, cx| {
                                     let handled = this.autocomplete.handle_key_down(

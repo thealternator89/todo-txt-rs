@@ -7,7 +7,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
+    AnyElement, App, Bounds, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
     MouseButton, ParentElement as _, Pixels, Styled as _, Window, anchored, deferred, div, point,
     px,
 };
@@ -16,6 +16,32 @@ use crate::colors::{context_color, project_color};
 use crate::todo::{AutocompleteCatalog, is_valid_tag_key};
 
 const MAX_SUGGESTIONS: usize = 8;
+const AUTOCOMPLETE_HINT: &str = "↑↓ navigate · Tab insert · Esc close";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutocompleteKeyAction {
+    MoveNext,
+    MovePrev,
+    Accept,
+    Dismiss,
+    Clear,
+    Ignore,
+}
+
+fn classify_keystroke(keystroke: &Keystroke) -> AutocompleteKeyAction {
+    if keystroke.modifiers.modified() {
+        return AutocompleteKeyAction::Ignore;
+    }
+
+    match keystroke.key.as_str() {
+        "down" => AutocompleteKeyAction::MoveNext,
+        "up" => AutocompleteKeyAction::MovePrev,
+        "tab" => AutocompleteKeyAction::Accept,
+        "escape" => AutocompleteKeyAction::Dismiss,
+        "left" | "right" | "home" | "end" => AutocompleteKeyAction::Clear,
+        _ => AutocompleteKeyAction::Ignore,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteKind {
@@ -374,22 +400,22 @@ impl InlineAutocomplete {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if !self.is_open() || event.keystroke.modifiers.modified() {
+        if !self.is_open() {
             return false;
         }
 
-        match event.keystroke.key.as_str() {
-            "down" => {
+        match classify_keystroke(&event.keystroke) {
+            AutocompleteKeyAction::MoveNext => {
                 self.move_next();
                 window.prevent_default();
                 true
             }
-            "up" => {
+            AutocompleteKeyAction::MovePrev => {
                 self.move_prev();
                 window.prevent_default();
                 true
             }
-            "tab" | "enter" => {
+            AutocompleteKeyAction::Accept => {
                 let accepted = self.accept(
                     None,
                     input,
@@ -404,16 +430,16 @@ impl InlineAutocomplete {
                 }
                 accepted
             }
-            "escape" => {
+            AutocompleteKeyAction::Dismiss => {
                 self.dismiss();
                 window.prevent_default();
                 true
             }
-            "left" | "right" | "home" | "end" => {
+            AutocompleteKeyAction::Clear => {
                 self.clear();
                 false
             }
-            _ => false,
+            AutocompleteKeyAction::Ignore => false,
         }
     }
 
@@ -495,7 +521,7 @@ impl InlineAutocomplete {
                     .border_color(theme.border.opacity(0.5))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("↑↓ navigate · Tab/↵ insert · Esc close"),
+                    .child(AUTOCOMPLETE_HINT),
             );
 
         Some(
@@ -609,5 +635,44 @@ Deploy +app-api +work @ops @alice due:2026-12-30 rec:+2w
         assert_eq!(comp.replace_range, 5..8);
         assert_eq!(comp.token_prefix, "+fa");
         assert_eq!(comp.items[0].label, "+Family");
+    }
+
+    #[test]
+    fn classify_keystroke_accepts_only_plain_tab_and_ignores_enter() {
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("tab").unwrap()),
+            AutocompleteKeyAction::Accept
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("enter").unwrap()),
+            AutocompleteKeyAction::Ignore
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("shift-tab").unwrap()),
+            AutocompleteKeyAction::Ignore
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("cmd-tab").unwrap()),
+            AutocompleteKeyAction::Ignore
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("up").unwrap()),
+            AutocompleteKeyAction::MovePrev
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("down").unwrap()),
+            AutocompleteKeyAction::MoveNext
+        );
+        assert_eq!(
+            classify_keystroke(&Keystroke::parse("escape").unwrap()),
+            AutocompleteKeyAction::Dismiss
+        );
+        for key in ["left", "right", "home", "end"] {
+            assert_eq!(
+                classify_keystroke(&Keystroke::parse(key).unwrap()),
+                AutocompleteKeyAction::Clear
+            );
+        }
+        assert_eq!(AUTOCOMPLETE_HINT, "↑↓ navigate · Tab insert · Esc close");
     }
 }

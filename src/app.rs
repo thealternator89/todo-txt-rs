@@ -10,7 +10,7 @@ use gpui_kit::base::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -220,7 +220,7 @@ impl TodoApp {
                     );
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if !this.add_autocomplete.is_open() => {
+                InputEvent::PressEnter { .. } => {
                     this.add_todo(window, cx);
                 }
                 _ => {}
@@ -474,19 +474,13 @@ impl TodoApp {
 
             let commit_ok = commit.clone();
             let commit_btn = commit.clone();
-            let modal_for_ok = modal.clone();
 
             dialog
                 .title(title)
                 .width(px(560.))
                 .centered()
                 .child(modal.clone())
-                .on_ok(move |_, window, cx| {
-                    if modal_for_ok.read(cx).is_autocomplete_open() {
-                        return false;
-                    }
-                    commit_ok(window, cx)
-                })
+                .on_ok(move |_, window, cx| commit_ok(window, cx))
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -1858,6 +1852,38 @@ impl Render for TodoApp {
                                                     });
                                                 }
                                             })
+                                            .capture_action(cx.listener(
+                                                |this, _: &IndentInline, window, cx| {
+                                                    if !this.add_autocomplete.is_open() {
+                                                        return;
+                                                    }
+                                                    let catalog =
+                                                        this.todos.autocomplete_catalog();
+                                                    if this.add_autocomplete.accept(
+                                                        None,
+                                                        &this.add_input,
+                                                        &catalog,
+                                                        today_local(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    ) {
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .capture_action(cx.listener(
+                                                |this, _: &Escape, window, cx| {
+                                                    if this.add_autocomplete.is_open() {
+                                                        this.add_autocomplete.dismiss();
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
                                             .capture_key_down(cx.listener(
                                                 |this, event: &KeyDownEvent, window, cx| {
                                                     let catalog =
